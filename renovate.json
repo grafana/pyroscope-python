@@ -31,6 +31,16 @@
       "matchPackageNames": ["openssl/openssl"],
       "matchUpdateTypes": ["major", "minor"],
       "enabled": false
+    },
+    {
+      "description": "Keep macOS GitHub runners current despite security:only-security-updates, with grouped updates for manual review.",
+      "matchManagers": ["github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["macos"],
+      "enabled": true,
+      "groupName": "macOS GitHub runners",
+      "groupSlug": "macos-github-runners",
+      "automerge": false
     }
   ],
   "customManagers": [
