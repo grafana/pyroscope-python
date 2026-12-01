@@ -366,7 +366,7 @@ pub(crate) mod tests {
             ("contentions", 1),
             ("buffer_dropped", 2),
             ("no_thread_state", 3),
-            ("null_frame", 6),
+            ("empty_stack", 6),
             ("invalid_code_type", 4),
             ("invalid_frame_owner", 17),
             ("read_errors", 5),
@@ -397,7 +397,7 @@ pub(crate) mod tests {
                 vec![("[dropped: no_thread_state]", "", 0)],
                 vec![30_000_000],
             ),
-            (vec![("[dropped: null_frame]", "", 0)], vec![60_000_000]),
+            (vec![("[dropped: empty_stack]", "", 0)], vec![60_000_000]),
             (
                 vec![("[dropped: invalid_code_type]", "", 0)],
                 vec![40_000_000],

@@ -191,11 +191,7 @@ fn thread_state_is_found_only_on_threads_that_have_one() {
     let missing = Err(unwind::Error::NoThreadState);
     // pyo3's own frames are not Python frames. From 3.15 the chain still has the thread
     // state's base frame, which is skipped; before, the state has no current frame.
-    let no_frame = if cfg!(Py_3_15) {
-        Ok(0)
-    } else {
-        Err(unwind::Error::NullFrame)
-    };
+    let no_frame = Err(unwind::Error::EmptyStack);
     assert_eq!(on_thread(false), (missing, missing, missing));
     // A thread keeps its state while detached.
     assert_eq!(on_thread(true), (missing, no_frame, no_frame));

@@ -79,9 +79,10 @@ const MAX_OWNER: u8 = layout::FRAME_OWNED_BY_INTERPRETER;
 pub enum Error {
     /// The calling thread has no Python thread state.
     NoThreadState,
-    /// The thread state has no current frame. From 3.15 this means it is not a live thread
-    /// state; before 3.15 its thread runs no Python code.
-    NullFrame,
+    /// The chain has no Python frame: the thread runs no Python code. Before 3.15 such a
+    /// thread state has no current frame; from 3.15 its chain is only the base frame, and a
+    /// null current frame means it is not a live thread state.
+    EmptyStack,
     /// Memory on the chain was unreadable.
     Read,
     /// A Python frame's executable was null or was not a code object.
@@ -149,7 +150,7 @@ pub struct Metrics {
     buffer_dropped: AtomicUsize,
     truncated: AtomicUsize,
     no_thread_state: AtomicUsize,
-    null_frame: AtomicUsize,
+    empty_stack: AtomicUsize,
     invalid_code_type: AtomicUsize,
     invalid_frame_owner: AtomicUsize,
     read_errors: AtomicUsize,
@@ -162,7 +163,7 @@ pub static METRICS: Metrics = Metrics {
     buffer_dropped: AtomicUsize::new(0),
     truncated: AtomicUsize::new(0),
     no_thread_state: AtomicUsize::new(0),
-    null_frame: AtomicUsize::new(0),
+    empty_stack: AtomicUsize::new(0),
     invalid_code_type: AtomicUsize::new(0),
     invalid_frame_owner: AtomicUsize::new(0),
     read_errors: AtomicUsize::new(0),
@@ -177,7 +178,7 @@ impl Metrics {
             ("contentions", &self.contentions),
             ("buffer_dropped", &self.buffer_dropped),
             ("no_thread_state", &self.no_thread_state),
-            ("null_frame", &self.null_frame),
+            ("empty_stack", &self.empty_stack),
             ("invalid_code_type", &self.invalid_code_type),
             ("invalid_frame_owner", &self.invalid_frame_owner),
             ("read_errors", &self.read_errors),
@@ -194,6 +195,7 @@ impl Metrics {
 /// Finds no thread state on CPython 3.15 until `pyroscope_python_thread_state::init` has succeeded.
 ///
 /// An invalid frame owner or an executable whose type is not `PyCode_Type` fails the entire stack.
+/// A chain without a Python frame fails with [`Error::EmptyStack`].
 /// [`MAX_FRAMES`] bounds the walk, skipped frames included.
 /// Writes the calling thread's frames into `frames`, innermost first, and returns that subslice.
 /// On error, the caller must discard the partial stack.
@@ -211,7 +213,7 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
     result.inspect_err(|error| {
         let counter = match error {
             Error::NoThreadState => &METRICS.no_thread_state,
-            Error::NullFrame => &METRICS.null_frame,
+            Error::EmptyStack => &METRICS.empty_stack,
             Error::InvalidCodeType => &METRICS.invalid_code_type,
             Error::InvalidFrameOwner => &METRICS.invalid_frame_owner,
             Error::Read => &METRICS.read_errors,
@@ -232,13 +234,6 @@ fn current_frame(tstate: usize) -> Result<usize, Error> {
 fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
     let mut frame = current_frame(tstate)?;
-    // From 3.15 every thread state's chain starts at a sentinel base frame, so there a null
-    // frame likely means the "thread state" is a stale pointer: libpython reused the TLS
-    // module id of an unloaded ELF, and the thread's DTV entry still points into the old
-    // module's block. Before 3.15 a thread state that runs no Python code has no frame.
-    if frame == 0 {
-        return Err(Error::NullFrame);
-    }
     let mut visited = 0;
     let mut pushed = 0;
     while frame != 0 {
@@ -270,6 +265,11 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
         };
         pushed += 1;
         frame = previous;
+    }
+    if pushed == 0 {
+        // pre 3.15 - current frame null (no python code)
+        // 3.15 only the skipped base frame (no python code), or a null frame from a stale tstate
+        return Err(Error::EmptyStack); // render as dropped in pprof instead of emtpy stack
     }
     Ok(&frames[..pushed])
 }
@@ -326,7 +326,7 @@ mod tests {
             (&metrics.contentions, 1),
             (&metrics.buffer_dropped, 2),
             (&metrics.no_thread_state, 3),
-            (&metrics.null_frame, 6),
+            (&metrics.empty_stack, 6),
             (&metrics.invalid_code_type, 4),
             (&metrics.invalid_frame_owner, 17),
             (&metrics.read_errors, 5),
@@ -339,7 +339,7 @@ mod tests {
             ("contentions", 1),
             ("buffer_dropped", 2),
             ("no_thread_state", 3),
-            ("null_frame", 6),
+            ("empty_stack", 6),
             ("invalid_code_type", 4),
             ("invalid_frame_owner", 17),
             ("read_errors", 5),
@@ -378,28 +378,51 @@ mod tests {
     }
 
     #[test]
-    fn thread_state_without_a_frame_fails_and_counts_null_frame() {
+    fn chain_without_python_frames_fails_and_counts_empty_stack() {
         init();
         let _guard = METRICS_LOCK.lock().unwrap();
-        let before = METRICS.null_frame.load(Ordering::Relaxed);
+        let before = METRICS.empty_stack.load(Ordering::Relaxed);
         let read_before = METRICS.read_errors.load(Ordering::Relaxed);
-        #[cfg(not(Py_3_13))]
-        let cframe = [0usize; 4];
-        let tstate = [0usize; 32];
-        #[cfg(not(Py_3_13))]
-        let tstate = {
-            let mut tstate = tstate;
-            set(&mut tstate, layout::THREAD_FRAME, cframe.as_ptr() as usize);
-            tstate
+        // One skipped frame, like the 3.15 base frame of a thread that runs no Python code.
+        #[cfg(Py_3_12)]
+        let skipped = {
+            let mut frame = [0usize; 16];
+            // SAFETY: OWNER is a byte offset within the synthetic frame array.
+            unsafe {
+                frame
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .add(layout::OWNER)
+                    .write(SKIP_OWNERS.trailing_zeros() as u8)
+            };
+            frame
         };
-        let tstate = tstate.as_ptr() as usize;
+        #[cfg(Py_3_12)]
+        let chains = [0, skipped.as_ptr() as usize];
+        #[cfg(not(Py_3_12))]
+        let chains = [0];
         let mut output = [Frame { code: 1, instr: 2 }; 1];
-        assert_eq!(
-            unwind_thread(tstate, &mut output, 13),
-            Err(Error::NullFrame)
-        );
+        for frame in chains {
+            #[cfg(not(Py_3_13))]
+            let mut cframe = [0usize; 4];
+            #[cfg(not(Py_3_13))]
+            let frame = {
+                set(&mut cframe, layout::CFRAME_FRAME, frame);
+                cframe.as_ptr() as usize
+            };
+            let mut tstate = [0usize; 32];
+            set(&mut tstate, layout::THREAD_FRAME, frame);
+            assert_eq!(
+                unwind_thread(tstate.as_ptr() as usize, &mut output, 13),
+                Err(Error::EmptyStack),
+                "frame={frame:#x}"
+            );
+        }
         assert_eq!(output, [Frame { code: 1, instr: 2 }]);
-        assert_eq!(METRICS.null_frame.load(Ordering::Relaxed), before + 13);
+        assert_eq!(
+            METRICS.empty_stack.load(Ordering::Relaxed),
+            before + 13 * chains.len()
+        );
         assert_eq!(METRICS.read_errors.load(Ordering::Relaxed), read_before);
     }
 
