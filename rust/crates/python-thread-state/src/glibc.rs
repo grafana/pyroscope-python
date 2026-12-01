@@ -35,16 +35,16 @@ pub unsafe fn init(py: Python<'_>) -> Result<(), ThreadStateError> {
     if reader::location().is_some() {
         return Ok(());
     }
-    let module = module_of(pyo3_ffi::PyGILState_GetThisThreadState as *const () as usize)
-        .ok_or(ThreadStateError::NoTlsSegment)?;
     // SAFETY: `py` proves the thread is attached, so it has a thread state.
     let tstate = unsafe { pyo3_ffi::PyGILState_GetThisThreadState() } as usize;
-    // Detached during the search because the attached thread state is also cached in a second
-    // thread-local variable, and so that joining the probe thread in `locate` never waits
-    // while holding the GIL.
     let location = py.detach(|| {
+        // avoid running dl_iterate_phdr under GIL
+        let module = module_of(pyo3_ffi::PyGILState_GetThisThreadState as *const () as usize)
+            .ok_or(ThreadStateError::NoTlsSegment)?;
+        // match a single thread local (there are two with GIL held)
         find_value(module, tstate)
             .ok_or(ThreadStateError::VariableNotFound)
+            // spawn and join the probe thread in `locate` without holding the GIL
             .and_then(|offset| locate(module, offset).ok_or(ThreadStateError::UnknownTlsLayout))
     })?;
     // SAFETY: `locate` verified the location on two threads. A concurrent call may have
