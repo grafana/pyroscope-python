@@ -167,26 +167,32 @@ unsafe impl Send for Image {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Image {}
 
+/// The load commands that follow the header, which is page-aligned. dyld does not check the
+/// alignment of load commands in every version, so commands, segments and sections are read
+/// field by field, without alignment assumptions.
 fn commands(header: *const Header) -> impl Iterator<Item = *const Command> {
     // SAFETY: `header` is the Mach-O header of a loaded image, which its load commands follow.
     let (count, first) = unsafe { ((*header).ncmds, header.add(1).cast::<Command>()) };
     core::iter::successors(Some(first), |&command| {
         // SAFETY: dyld accepted the image, so every command is `cmdsize` bytes long.
-        Some(unsafe { command.byte_add((*command).cmdsize as usize) })
+        let size = unsafe { (&raw const (*command).cmdsize).read_unaligned() };
+        // SAFETY: as above; the next command, or the end of the load commands.
+        Some(unsafe { command.byte_add(size as usize) })
     })
     .take(count as usize)
 }
 
 fn segments(header: *const Header) -> impl Iterator<Item = *const Segment> {
     commands(header)
-        // SAFETY: `commands` yields the image's load commands.
-        .filter(|&command| unsafe { (*command).cmd } == LC_SEGMENT_64)
+        .filter(|&command| {
+            // SAFETY: `commands` yields the image's load commands.
+            let cmd = unsafe { (&raw const (*command).cmd).read_unaligned() };
+            cmd == LC_SEGMENT_64
+        })
         .map(<*const Command>::cast)
 }
 
-/// The sections that follow a segment command. dyld requires load commands to be 4-byte
-/// aligned only, so segments and sections are read field by field, without alignment
-/// assumptions.
+/// The sections that follow a segment command.
 fn sections(segment: *const Segment) -> impl Iterator<Item = *const Section> {
     // SAFETY: `segment` is a segment command of a loaded image, followed by its `nsects`
     // sections.
