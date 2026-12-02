@@ -171,8 +171,6 @@ pub struct Image {
 // SAFETY: `header` points at the Mach-O header and load commands of a loaded image, which
 // dyld does not write after loading and which are only read through it, from any thread.
 unsafe impl Send for Image {}
-// SAFETY: as for `Send`.
-unsafe impl Sync for Image {}
 
 /// The load commands that follow the header, which is page-aligned. dyld does not check the
 /// alignment of load commands in every version, so commands, segments and sections are read
