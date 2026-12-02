@@ -19,6 +19,20 @@
 //! `pyroscope_python_thread_state` accepts a [`Location`] only after checking it on two threads
 //! against dyld's own answer and the `malloc` block the key holds.
 //!
+//! The word read is the calling thread's own variable or nothing, so it needs no `thread_id`
+//! check, unlike a value read through the glibc DTV:
+//! - at thread exit libpthread clears the key's slot before it calls the destructor that frees
+//!   the block, so the slot holds a live block or null, never a freed one;
+//! - dyld fills a new block before it stores it in the slot;
+//! - dyld never deletes an image's key and keeps an image that has thread-local variables
+//!   loaded (short of the private `RTLD_UNLOADABLE`), so the key is not reused.
+//!
+//! The variable is the one `PyGILState_GetThisThreadState` returns, so [`current`] finds what
+//! the API finds. CPython sets `thread_id` once, on the creating thread, so a `thread_id` check
+//! would drop a thread state attached on another thread. A thread state that another thread
+//! freed, as at interpreter finalisation, can still be read, as through the API; the
+//! unwinder's checks and kindasafe are the defence.
+//!
 //! Reads use kindasafe under the recovery preconditions documented at crate level.
 
 use crate::{Error, read_usize};

@@ -45,14 +45,15 @@ pub unsafe fn init(py: Python<'_>) -> Result<(), ThreadStateError> {
     }
     // SAFETY: `py` proves the thread is attached, so it has a thread state.
     let tstate = unsafe { pyo3_ffi::PyGILState_GetThisThreadState() } as usize;
-    // Detached during the search because the attached thread state is also cached in a second
-    // thread-local variable, so that `dladdr` in `image_of` never waits for dyld while holding
-    // the GIL, and so that joining the probe thread in `locate` never does either.
     let location = py.detach(|| {
+        // `dladdr` takes dyld's lock; do not wait for it with the GIL held.
         let image = image_of(pyo3_ffi::PyGILState_GetThisThreadState as *const () as usize)
             .ok_or(ThreadStateError::NoTlsSegment)?;
+        // While attached, `_Py_tss_tstate` holds the thread state too. Detached, only
+        // `_Py_tss_gilstate` does, the variable `PyGILState_GetThisThreadState` returns.
         find_value(image, tstate)
             .ok_or(ThreadStateError::VariableNotFound)
+            // The probe thread in `locate` is spawned and joined without holding the GIL.
             .and_then(|descriptor| {
                 locate(image, descriptor).ok_or(ThreadStateError::UnknownTlsLayout)
             })
