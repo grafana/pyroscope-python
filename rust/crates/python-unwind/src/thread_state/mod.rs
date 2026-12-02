@@ -6,7 +6,7 @@
 //! - [`glibc`]: 3.15 on glibc (x86-64 and aarch64), direct reads at the location that
 //!   `pyroscope_python_thread_state::init` found, verified and stored with `set_location`;
 //! - `musl`: 3.15 on musl, the API;
-//! - [`macos`]: 3.15 on macOS (x86-64 and arm64), a load at the location in the block of
+//! - `macos`: 3.15 on macOS (x86-64 and arm64), a load at the location in the block of
 //!   CPython's pthread key that `pyroscope_python_thread_state::init` found, verified and
 //!   stored with `set_location`.
 //!
