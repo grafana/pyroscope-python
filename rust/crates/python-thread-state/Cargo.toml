@@ -11,8 +11,9 @@ pyo3-ffi.workspace = true
 kindasafe.workspace = true
 libc = "0.2"
 
-# The signal-time reader that `init` configures exists only on these targets.
-[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The signal-time reader that `init` configures exists only on these targets. Elsewhere the
+# dependency would be unused, which cargo warns about.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
 pyroscope-python-unwind = { path = "../python-unwind" }
 
 [dev-dependencies]
