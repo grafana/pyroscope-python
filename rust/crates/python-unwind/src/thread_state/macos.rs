@@ -85,6 +85,7 @@ static KEY: AtomicU32 = AtomicU32::new(UNKNOWN);
 static OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 /// The location stored by [`set_location`], if any.
+#[inline(always)]
 pub fn location() -> Option<Location> {
     match KEY.load(Ordering::Acquire) {
         UNKNOWN | WRITING => None,

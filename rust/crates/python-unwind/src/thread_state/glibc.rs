@@ -133,6 +133,7 @@ static OFFSET: AtomicIsize = AtomicIsize::new(0);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
 /// The location stored by [`set_location`], if any.
+#[inline(always)]
 pub fn location() -> Option<Location> {
     let kind = KIND.load(Ordering::Acquire);
     let offset = OFFSET.load(Ordering::Relaxed);
