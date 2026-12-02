@@ -48,12 +48,15 @@ mod glibc;
 #[cfg(all(Py_3_15, target_os = "linux", target_env = "gnu"))]
 pub use glibc::init;
 
-// Where the handler calls `PyGILState_GetThisThreadState`: up to 3.14 everywhere, and 3.15 on
-// musl.
-#[cfg(any(not(Py_3_15), all(target_os = "linux", target_env = "musl")))]
-mod api;
-#[cfg(any(not(Py_3_15), all(target_os = "linux", target_env = "musl")))]
-pub use api::init;
+#[cfg(not(Py_3_15))]
+mod pre_3_15;
+#[cfg(not(Py_3_15))]
+pub use pre_3_15::init;
+
+#[cfg(all(Py_3_15, target_os = "linux", target_env = "musl"))]
+mod musl;
+#[cfg(all(Py_3_15, target_os = "linux", target_env = "musl"))]
+pub use musl::init;
 
 // Compiled for every CPython version, so that the search is tested on all of them.
 #[cfg(target_os = "macos")]
