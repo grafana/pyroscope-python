@@ -2,80 +2,43 @@
 //! `PyGILState_GetThisThreadState` but without the dynamic loader's TLS access path.
 //!
 //! [`current`] has one implementation per platform:
-//! - `pre_3_15`: up to 3.14, the API, on every platform;
+//! - `api`: up to 3.14 on every platform, and 3.15 on musl, the API;
 //! - [`glibc`]: 3.15 on glibc (x86-64 and aarch64), direct reads at the location that
 //!   `pyroscope_python_thread_state::init` found, verified and stored with `set_location`;
-//! - `musl`: 3.15 on musl, the API;
 //! - [`macos`]: 3.15 on macOS (x86-64 and arm64), a load at the location in the block of
 //!   CPython's pthread key that `pyroscope_python_thread_state::init` found, verified and
-//!   stored with `set_location`;
-//! - `unsupported`: 3.15 elsewhere, which finds no thread state.
+//!   stored with `set_location`.
+//!
+//! 3.15 does not build for any other platform: reading the thread state through the API is
+//! not known to be async-signal-safe there.
+
+// The cfgs do not name an architecture: kindasafe builds only for x86-64 and aarch64, so the
+// crate does too.
 
 // Compiled for every CPython version, so that its tests and the search in
 // `pyroscope_python_thread_state` run on all of them.
-#[cfg(all(
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod glibc;
-#[cfg(all(
-    Py_3_15,
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(Py_3_15, target_os = "linux", target_env = "gnu"))]
 pub use glibc::{current, location, set_location};
 
-#[cfg(not(Py_3_15))]
-mod pre_3_15;
-#[cfg(not(Py_3_15))]
-pub use pre_3_15::current;
-
-#[cfg(all(Py_3_15, target_os = "linux", target_env = "musl"))]
-mod musl;
-#[cfg(all(Py_3_15, target_os = "linux", target_env = "musl"))]
-pub use musl::current;
+// Where `PyGILState_GetThisThreadState` is async-signal-safe: up to 3.14 everywhere, and 3.15
+// on musl.
+#[cfg(any(not(Py_3_15), all(target_os = "linux", target_env = "musl")))]
+mod api;
+#[cfg(any(not(Py_3_15), all(target_os = "linux", target_env = "musl")))]
+pub use api::current;
 
 // Compiled for every CPython version, so that its tests and the search in
 // `pyroscope_python_thread_state` run on all of them.
-#[cfg(all(
-    target_os = "macos",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(all(
-    Py_3_15,
-    target_os = "macos",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(Py_3_15, target_os = "macos"))]
 pub use macos::{current, location, set_location};
 
 #[cfg(all(
     Py_3_15,
-    not(all(target_os = "linux", target_env = "musl")),
-    not(all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )),
-    not(all(
-        target_os = "macos",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))
+    not(target_os = "macos"),
+    not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))
 ))]
-mod unsupported;
-#[cfg(all(
-    Py_3_15,
-    not(all(target_os = "linux", target_env = "musl")),
-    not(all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )),
-    not(all(
-        target_os = "macos",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))
-))]
-pub use unsupported::current;
+compile_error!("CPython 3.15 requires Linux with glibc or musl, or macOS");
