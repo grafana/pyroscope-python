@@ -14,10 +14,10 @@
 //! variable is read as the word at its offset in `pthread_getspecific(key)`, when that is not
 //! null.
 //!
-//! The descriptor layout is private to dyld and changed in 2025. Only the key is taken from
-//! it, from a field both layouts share; [`locate`] derives the offset from dyld's own answer
-//! and accepts it only if, on two threads, it is the same and lies in the `malloc` block that
-//! the key holds.
+//! The descriptor layout is private to dyld and changed in 2025. Only the two fields that both
+//! layouts share are taken from it, the accessor and the key; [`locate`] derives the offset
+//! from dyld's own answer and accepts it only if, on two threads, it is the same and lies in
+//! the `malloc` block that the key holds.
 //!
 //! The module is compiled for every CPython version, so that the search is tested on all of
 //! them, but [`init`] is used only on 3.15.
