@@ -17,7 +17,7 @@
 //!
 //! The interrupted thread's state comes from [`thread_state::current`], which on CPython 3.15
 //! finds none until `pyroscope_python_thread_state::init` has succeeded. On glibc it reads
-//! CPython's thread-local variable with direct loads through [`thread_state::glibc`],
+//! CPython's thread-local variable with direct loads through `thread_state::glibc`,
 //! never through the dynamic loader. On macOS it loads the variable from the block of
 //! CPython's pthread key through `thread_state::macos`, never through dyld's accessor.
 //!
