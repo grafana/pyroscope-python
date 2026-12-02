@@ -122,9 +122,11 @@ struct Thunk {
     _private: [u32; 3],
 }
 
-/// A thread-local variable of a loaded image: its prepared [`Thunk`]. Only [`descriptors`]
-/// constructs one, from the sections of an image that dyld loaded, so holding a `Descriptor`
-/// proves that the thunk is dyld's and its accessor can be called.
+/// A thread-local variable of a loaded image: its [`Thunk`]. Only [`descriptors`] constructs
+/// one, from the sections of an image that dyld loaded, so the thunk can be read. That does not
+/// show that dyld prepared it: until then its accessor word is bound to a function that
+/// aborts, and its key is 0. dyld writes both together, so [`Descriptor::address`] calls the
+/// accessor only when the key is not 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Descriptor(*const Thunk);
 
@@ -142,10 +144,14 @@ impl Descriptor {
     }
 
     /// The variable's address in the calling thread, allocating the image's block as a first
-    /// access would. `None` if dyld has not prepared the thunk. Not async-signal-safe.
+    /// access would. `None` if dyld has not prepared the thunk, which its key of 0 shows. Not
+    /// async-signal-safe.
     pub fn address(self) -> Option<usize> {
-        // SAFETY: as in `key`. The accessor is the one dyld wrote into a thunk it prepared, and
-        // this is the call compiled code makes to reach the variable.
+        if self.key() == 0 {
+            return None;
+        }
+        // SAFETY: as in `key`. The key is not 0, so the accessor is the one dyld wrote into a
+        // thunk it prepared, and this is the call compiled code makes to reach the variable.
         unsafe {
             let accessor = (&raw const (*self.0).address).read_unaligned()?;
             Some(accessor(self.0) as usize)
