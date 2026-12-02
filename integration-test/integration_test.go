@@ -29,7 +29,6 @@ const (
 type profileConfig struct {
 	onCPU       bool
 	gilOnly     bool
-	stack       bool
 	signalTimer string
 }
 
@@ -47,10 +46,6 @@ func TestPythonProfilerOffCPUWithGILOnly(t *testing.T) {
 
 func TestPythonProfilerOffCPUWithoutGILOnly(t *testing.T) {
 	testPythonProfilerConfiguration(t, profileConfig{onCPU: false, gilOnly: false})
-}
-
-func TestPythonStackProfilerOnCPU(t *testing.T) {
-	testPythonProfilerConfiguration(t, profileConfig{onCPU: true, stack: true})
 }
 
 func TestPythonSignalProfilerITimer(t *testing.T) {
@@ -141,122 +136,20 @@ func TestPythonSignalProfilerLifecycle(t *testing.T) {
 	}
 }
 
-func TestPythonStackProfilerRestart(t *testing.T) {
-	skipUnlessProfiler(t, "stack")
-	wheelDir := ensureWheel(t)
-
-	net := dockertest.CreateNetwork(t)
-	pyroscopeURL := startPyroscope(t, net)
-	appName := fmt.Sprintf("pyroscopers.python.test.restart.%d", time.Now().UnixNano())
-	canaryFirst := randomHex(t, 16)
-	canarySecond := randomHex(t, 16)
-	workload := startPythonTestContainer(t, net, wheelDir, "restart_workload.py", map[string]string{
-		"PYROSCOPE_APPLICATION_NAME": appName,
-		"CANARY_FIRST":               canaryFirst,
-		"CANARY_SECOND":              canarySecond,
-	})
-	t.Cleanup(func() {
-		requireCleanStop(t, workload)
-	})
-
-	selector := func(canary string) string {
-		return fmt.Sprintf(`{service_name="%s",canary="%s"}`, appName, canary)
-	}
-	prefix := threadStackPrefix
-	for _, phase := range []struct{ canary, leaf string }{{canaryFirst, "burn_first"}, {canarySecond, "burn_second"}} {
-		requireProfileShape(t, workload, pyroscopeURL, cpuProfileTypeID, selector(phase.canary), profileShape{
-			stacks: []stackShare{
-				{prefix + phase.leaf, 0.60, 1},
-				{prefix + phase.leaf + ";Event.is_set", 0, 0.40},
-			},
-			minTotal: int64(time.Second), minCoverage: 0.90,
-		}, 3*time.Minute)
-	}
-}
-
-func TestPythonStackProfilerCpuTimerFork(t *testing.T) {
-	skipUnlessProfiler(t, "stack")
-	if !pythonSupportsCPUTimer(t) {
-		t.Skip("CPU timers require CPython 3.12+; older versions use the wall sampler")
-	}
-	wheelDir := ensureWheel(t)
-
-	net := dockertest.CreateNetwork(t)
-	pyroscopeURL := startPyroscope(t, net)
-	appName := fmt.Sprintf("pyroscopers.python.test.cputimerfork.%d", time.Now().UnixNano())
-	canary := randomHex(t, 16)
-	workload := startPythonTestContainer(t, net, wheelDir, "sighandler_workload.py", map[string]string{
-		"PYROSCOPE_APPLICATION_NAME": appName,
-		"SCENARIO":                   "cpu_timer_worker_fork_onstack_signal",
-		"CANARY":                     canary,
-	})
-
-	selector := fmt.Sprintf(`{service_name="%s",canary="%s"}`, appName, canary)
-	prefix := threadStackPrefix +
-		"run_worker.<locals>.work;cpu_timer_worker_fork_onstack_signal.<locals>.work;burn_after_fork;burn_for"
-	// One second is spent in burn_for before the fork, then 15 seconds after.
-	// The inline arithmetic loop stays in one Python frame, so the complete
-	// post-fork stack should receive about 15/16 (94%) of the CPU sample weight.
-	requireProfileShape(t, workload, pyroscopeURL, cpuProfileTypeID, selector, profileShape{
-		stacks: []stackShare{
-			{prefix, 0.90, 1},
-		},
-		minTotal: int64(3 * time.Second), minCoverage: 0.90,
-	}, 3*time.Minute)
-	requireContainerExit(t, workload, 0, 3*time.Minute)
-}
-
 func TestPythonNonCPUIntegrationSuites(t *testing.T) {
 	t.Run("memory profiler", testPythonMemoryProfiler)
 	t.Run("concurrent configure shutdown", testPythonConcurrentConfigureShutdown)
 	t.Run("atexit shutdown", testPythonAtexitShutdown)
-	t.Run("fork child", testPythonForkChild)
 }
 
 func TestPythonSignalHandlerSuites(t *testing.T) {
-	skipUnlessProfiler(t, "stack", "py-spy")
+	skipUnlessProfiler(t, "py-spy")
 	wheelDir := ensureWheel(t)
 
 	net := dockertest.CreateNetwork(t)
 	startPyroscope(t, net)
-	scenarios := []string{
-		"import_installs_nothing",
-		"stack_offcpu_refused",
-		"pyspy_and_memory_install_nothing",
-		"first_cpu_configure_wins",
-		"stack_installs_both",
-		"faulthandler_unpatched",
-		"reconfigure_keeps_handlers",
-		"foreign_after_configure_is_not_reclaimed",
-		"crash_with_our_handler",
-		"sigbus_with_our_handler",
-		"crash_chains_to_earlier_faulthandler",
-		"crash_after_faulthandler_takeover",
-		"faulthandler_enable_after_configure_stops_sampling",
-		"takeover_stops_sampling",
-		"cpu_timer_unsupported_fallback",
-		"cpu_timer_restart_refused",
-		"cpu_timer_fork_child_refused",
-		"cpu_timer_shutdown_elsewhere_then_fork",
-		"cpu_timer_fork_keeps_app_altstack",
-		"cpu_timer_fork_on_altstack_keeps_mapping",
-	}
-	for _, scenario := range scenarios {
+	for _, scenario := range []string{"import_installs_nothing", "pyspy_and_memory_install_nothing"} {
 		t.Run(scenario, func(t *testing.T) {
-			switch scenario {
-			case "import_installs_nothing":
-			case "pyspy_and_memory_install_nothing":
-				skipUnlessProfiler(t, "py-spy")
-			default:
-				skipUnlessProfiler(t, "stack")
-			}
-			if scenario == "cpu_timer_unsupported_fallback" {
-				if pythonSupportsCPUTimer(t) {
-					t.Skip("fallback applies to CPython older than 3.12")
-				}
-			} else if strings.HasPrefix(scenario, "cpu_timer_") && !pythonSupportsCPUTimer(t) {
-				t.Skip("CPU timers require CPython 3.12+; older versions use the wall sampler")
-			}
 			appName := fmt.Sprintf("pyroscopers.python.test.sighandler.%d", time.Now().UnixNano())
 			workload := startPythonTestContainer(t, net, wheelDir, "sighandler_workload.py", map[string]string{
 				"PYROSCOPE_APPLICATION_NAME": appName,
@@ -284,16 +177,6 @@ func pythonVersion(t *testing.T) (int, int) {
 		t.Fatalf("invalid PYTHON_VERSION %q: %v", version, err)
 	}
 	return major, minor
-}
-
-func pythonSupportsCPUTimer(t *testing.T) bool {
-	t.Helper()
-	var major, minor int
-	version := envOrDefault("PYTHON_VERSION", "3.11")
-	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
-		t.Fatalf("invalid PYTHON_VERSION %q: %v", version, err)
-	}
-	return major > 3 || major == 3 && minor >= 12
 }
 
 func testPythonMemoryProfiler(t *testing.T) {
@@ -363,28 +246,6 @@ func testPythonAtexitShutdown(t *testing.T) {
 	})
 
 	requireContainerExit(t, workload, 0, 2*time.Minute)
-}
-
-func testPythonForkChild(t *testing.T) {
-	skipUnlessProfiler(t, "stack")
-	wheelDir := ensureWheel(t)
-
-	net := dockertest.CreateNetwork(t)
-	pyroscopeURL := startPyroscope(t, net)
-	appName := fmt.Sprintf("pyroscopers.python.test.fork.%d", time.Now().UnixNano())
-	canary := randomHex(t, 16)
-	workload := startPythonTestContainer(t, net, wheelDir, "fork_workload.py", map[string]string{
-		"PYROSCOPE_APPLICATION_NAME": appName,
-		"CANARY":                     canary,
-	})
-
-	labelSelector := fmt.Sprintf(`{service_name="%s",canary="%s"}`, appName, canary)
-	requireProfileShape(t, workload, pyroscopeURL, cpuProfileTypeID, labelSelector, profileShape{
-		stacks:   []stackShare{{"<module>;main;fork;fork_child_main;fork_child_burn", 0.90, 1}},
-		minTotal: int64(time.Second), minCoverage: 0.90,
-	}, 3*time.Minute)
-
-	requireContainerExit(t, workload, 0, 3*time.Minute)
 }
 
 func testPythonProfilerConfiguration(t *testing.T, cfg profileConfig) {
@@ -757,9 +618,6 @@ func boolString(v bool) string {
 }
 
 func (c profileConfig) implementation() string {
-	if c.stack {
-		return "Stack"
-	}
 	if c.signalTimer != "" {
 		return "Signal"
 	}

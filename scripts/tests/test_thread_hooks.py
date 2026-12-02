@@ -36,7 +36,7 @@ class ThreadHookTests(unittest.TestCase):
         release_new = threading.Event()
         ready_new = threading.Event()
         calls = {
-            name: {"register": [], "unregister": []} for name in ("stack", "signal")
+            name: {"register": [], "unregister": []} for name in ("first", "second")
         }
 
         def worker():
@@ -48,15 +48,15 @@ class ThreadHookTests(unittest.TestCase):
         self.assertTrue(ready.wait(5))
 
         def install(name):
-            hooks._install_stack_threads(
+            hooks._install_thread_hooks(
                 threading,
                 lambda ident, native: calls[name]["register"].append((ident, native)),
                 lambda ident: calls[name]["unregister"].append(ident),
             )
 
         try:
-            install("stack")
-            install("signal")
+            install("first")
+            install("second")
             self.assertIs(threading.Thread._bootstrap_inner, original_bootstrap_inner)
             self.assertIsNot(threading.Thread._delete, original_delete)
 

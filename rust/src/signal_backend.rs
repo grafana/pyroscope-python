@@ -220,7 +220,7 @@ pub mod threads {
                 // The Python wrappers survive fork; refresh their registry without wrapping again.
                 lock(&LIVE).get_or_insert_default().clear();
                 py.import("pyroscope")?
-                    .getattr("_register_stack_threads")?
+                    .getattr("_register_threads")?
                     .call1((
                         py.import("threading")?,
                         wrap_pyfunction!(register_thread, py)?,
@@ -230,7 +230,7 @@ pub mod threads {
             return Ok(());
         }
         py.import("pyroscope")?
-            .getattr("_install_stack_threads")?
+            .getattr("_install_thread_hooks")?
             .call1((
                 py.import("threading")?,
                 wrap_pyfunction!(register_thread, py)?,

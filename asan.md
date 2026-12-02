@@ -1,6 +1,6 @@
 # ASAN builds
 
-`docker/asan.Dockerfile` builds CPython, the C++ profilers, and the Rust extension (including std) with AddressSanitizer. Test-only: fresh toolchains, no glibc or manylinux constraints.
+`docker/asan.Dockerfile` builds CPython, the C++ memory profiler, and the Rust extension (including std) with AddressSanitizer. Test-only: fresh toolchains, no glibc or manylinux constraints.
 
 - `runtime` target: CPython from the `PYTHON_REF` branch (default `3.14`), `--enable-shared --with-address-sanitizer --without-pymalloc`, clang 22 on Ubuntu 26.04.
 - `wheel` target: a `linux_*` wheel built with that interpreter, Rust nightly `-Zsanitizer=address` with `build-std`, C/C++ with `-fsanitize=address`. All of it uses recoverable checks.
@@ -11,7 +11,6 @@
 make asan/test                                  # image + wheel + full integration suite
 make asan/test PROFILER=py-spy                   # only py-spy
 make asan/test PROFILER=signal                   # only Signal (ITimer and CTimer)
-make asan/test PROFILER=stack                    # Stack and memory (vendored dd-trace-py)
 make asan/test PROFILER=py-spy RUN='Callbacks'    # subset
 make asan/image                                 # pyroscope-python-asan:3.14
 make asan/wheel                                 # dist/asan/*.whl
@@ -24,14 +23,13 @@ Tested with CPython 3.11 to 3.15. 3.11 still finds system libraries through `set
 
 `PROFILER` defaults to `all`. The same selector works directly with Go:
 `cd integration-test && go test -v -timeout 60m . -profiler=py-spy`.
-Accepted values are `all`, `py-spy`, `signal`, and `stack`; `dd-trace-py`
-is an alias for `stack`. A selected implementation skips unrelated CPU tests.
+Accepted values are `all`, `py-spy`, and `signal`. A selected implementation
+skips unrelated CPU tests.
 Memory-only tests run in every suite, so each ASAN job covers the memory profiler. Lifecycle tests run with their existing implementation.
 Signal supports CPython 3.11–3.15 and is skipped on other versions.
 
 `TestPythonProfilerCallbacks` runs a 20-second C-to-Python callback loop for
-py-spy, both Signal timers, and Stack (both its default sampler and explicit wall
-sampler). It runs in the regular integration suite and each matching ASAN job.
+py-spy and both Signal timers. It runs in the regular integration suite and each matching ASAN job.
 Unlike the hashing workload's ordinary Python calls, `map` callbacks repeatedly
 enter and return from the C evaluator, exposing stale reads of its stack-local
 `_PyCFrame` and `entry_frame` on applicable Python versions. The test requires a
@@ -52,11 +50,11 @@ Set `PYROSCOPE_TEST_LOG_DIR` to an output directory to save container logs local
 
 The image sets `detect_leaks=0`.
 
-- ASAN's SIGSEGV/SIGBUS handlers stay on (`handle_segv=1:handle_sigbus=1`, the defaults). kindasafe installs no recovery handlers in ASAN builds, so these handlers are what reports a Signal profiler read of an unmapped address. Without them the process dies from the signal with no report. The Stack profiler installs its own handlers on top and chains faults it does not recover to ASAN's.
-- `TestPythonSignalHandlerSuites` runs its child processes with `handle_segv=0:handle_sigbus=0`, because its scenarios assert which handler owns SIGSEGV/SIGBUS and expect deaths by signal.
+- ASAN's SIGSEGV/SIGBUS handlers stay on (`handle_segv=1:handle_sigbus=1`, the defaults). kindasafe installs no recovery handlers in ASAN builds, so these handlers are what reports a Signal profiler read of an unmapped address. Without them the process dies from the signal with no report.
+- `TestPythonSignalHandlerSuites` runs its child processes with `handle_segv=0:handle_sigbus=0`, because its scenarios assert that no handler owns SIGSEGV/SIGBUS.
 - Stack-use-after-return detection stays on (the default). It catches reads of returned C stack frames such as `_PyEval_EvalFrameDefault`'s `entry` frame.
 - Add `halt_on_error=0` to keep running after a report. For the Signal profiler, a report from the `SIGPROF` handler then runs ASAN's reporter to completion inside the handler, which is not async-signal-safe and can deadlock.
-- Add `suppress_equal_pcs=0` too. With `halt_on_error=0`, ASAN reports each faulting pc once, and every stack profiler read goes through the single `memcpy` in `safe_memcpy`. So the first report, usually the short-string over-read in `pyunicode_to_utf8`, hides every later bad read from any caller, including freed frames and wrong code objects. The same applies to the py-spy wrapper, whose reports all come from one call site.
+- Add `suppress_equal_pcs=0` too. With `halt_on_error=0`, ASAN reports each faulting pc once. The py-spy wrapper's reports all come from one call site, so the first report hides every later bad read.
 
 ## py-spy reads
 

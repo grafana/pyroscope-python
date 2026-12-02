@@ -108,7 +108,6 @@ func TestConfigurationProfileShape(t *testing.T) {
 		{"cpu", cpu, profileConfig{onCPU: true}, true},
 		{"gil only", cpu, profileConfig{gilOnly: true}, true},
 		{"wall", wall, profileConfig{}, true},
-		{"stack 311+", cpu, profileConfig{onCPU: true, stack: true}, true},
 		{"ctimer 311+", cpu, profileConfig{onCPU: true, signalTimer: "CTimer"}, true},
 		{"itimer", cpu, profileConfig{onCPU: true, signalTimer: "ITimer"}, true},
 		{"truncated stack", strings.ReplaceAll(cpu, "Thread._bootstrap;", ""), profileConfig{onCPU: true}, false},
