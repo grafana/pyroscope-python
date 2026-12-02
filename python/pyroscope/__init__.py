@@ -81,60 +81,6 @@ def configure(
     )
 
 
-def configure_experimental_stack_profiler(
-    max_nframe=128,
-    max_threads=25,
-    adaptive_sampling=True,
-    adaptive_target_overhead=0.01,
-    adaptive_max_interval_us=100000,
-    adaptive_baseline=0.0,
-    adaptive_p_stable_window_s=600,
-    adaptive_p_stable_percentile=95.0,
-    cpu_timer_enabled=True,
-    cpu_timer_interval_ms=10,
-):
-    """Set the options of the stack CPU profiler, for the whole process.
-
-    Only the first call takes effect. A later call is refused and returns
-    False, including after shutdown(), and so is any call made once a
-    configure() with cpu_implementation=ProfilerImplementation.Stack has
-    started the profiler.
-
-    The profiler reads the sampled memory with memcpy under its own
-    SIGSEGV/SIGBUS handlers, and configure() returns False when it cannot
-    install them. Enable faulthandler before configure(): the handlers chain
-    to the faulthandler that is already installed, but a later
-    faulthandler.enable() replaces them and the profiler stops sampling.
-
-    max_threads caps how many threads one sampling cycle covers; past the cap
-    the sampler picks a uniform random subset. 0 means no cap.
-
-    cpu_timer_enabled uses per-thread CPU timers on Linux CPython 3.12+.
-    Older Python versions and macOS use the wall sampler even when this
-    option is enabled. With CPU timers active, the profiler cannot restart
-    after shutdown() or in a fork child, and configure() returns False.
-
-    adaptive_sampling moves the sampling interval between 100us and
-    adaptive_max_interval_us to keep the sampler near adaptive_target_overhead,
-    a fraction of the process CPU time. adaptive_baseline is an overhead floor
-    in core-percent units (1 = 0.01 core, 0 disables the floor), and
-    adaptive_p_stable_percentile is a percentage between 0 and 100 of the app
-    CPU seen over the last adaptive_p_stable_window_s seconds.
-    """
-    return lib.configure_experimental_stack_profiler(
-        max_nframe,
-        max_threads,
-        adaptive_sampling,
-        adaptive_target_overhead,
-        adaptive_max_interval_us,
-        adaptive_baseline,
-        adaptive_p_stable_window_s,
-        adaptive_p_stable_percentile,
-        cpu_timer_enabled,
-        cpu_timer_interval_ms,
-    )
-
-
 def shutdown():
     drop = lib.drop_agent()
 
@@ -199,7 +145,7 @@ def test_logger():
     warnings.warn("deprecated, no longer applicable", DeprecationWarning)
 
 
-def _install_stack_threads(threading, register, unregister):
+def _install_thread_hooks(threading, register, unregister):
     Thread = threading.Thread
     orig_set_native_id = Thread._set_native_id
 
@@ -224,10 +170,10 @@ def _install_stack_threads(threading, register, unregister):
     Thread._delete = _delete
     Thread._set_native_id = _set_native_id
 
-    _register_stack_threads(threading, register)
+    _register_threads(threading, register)
 
 
-def _register_stack_threads(threading, register):
+def _register_threads(threading, register):
     current_id = threading.get_ident()
     for tid, thread in list(threading._active.items()):
         # Older Python versions retain the parent's Thread.native_id after fork.

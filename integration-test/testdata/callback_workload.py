@@ -15,9 +15,6 @@ def callback(value):
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    if os.environ.get("STACK_WALL") == "true":
-        if not pyroscope.configure_experimental_stack_profiler(cpu_timer_enabled=False):
-            raise AssertionError("could not configure the Stack wall sampler")
     if not pyroscope.configure(
         application_name=os.environ["PYROSCOPE_APPLICATION_NAME"],
         server_address=os.environ["PYROSCOPE_SERVER_ADDRESS"],

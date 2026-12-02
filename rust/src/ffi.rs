@@ -15,7 +15,5 @@ pub extern "C" fn pyroscope_push_sample(
     let values = unsafe { &*values };
     match builder_type {
         PprofBuilderType::Memory => crate::memory::push_sample(frames, values),
-        PprofBuilderType::CpuWall => crate::stack::push_sample(frames, values),
-        PprofBuilderType::OnCpu => crate::stack::push_oncpu_sample(frames, values),
     }
 }

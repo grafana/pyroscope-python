@@ -3,7 +3,6 @@ mod memory;
 mod pyspy_backend;
 mod signal_backend;
 mod signal_sampler;
-mod stack;
 
 // Re-exports structs
 pub use crate::pyroscope::PyroscopeAgent;
@@ -50,7 +49,6 @@ fn at_fork_after_in_child(py: Python<'_>) -> PyResult<()> {
     // handling in the child and reset ACTIVE/HANDLED_SIGNALS without acquiring
     // mutexes that may have been held by threads that did not survive the fork.
     memory::postfork_child();
-    stack::postfork_child();
     encode::interner::postfork_child();
     ffikit::stop_profilers(py);
     ffikit::at_fork_after_in_child(py);
@@ -137,35 +135,6 @@ fn initialize_logging(logging_level: u32) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-fn configure_experimental_stack_profiler(
-    max_nframe: u32,
-    max_threads: u32,
-    adaptive_sampling: bool,
-    adaptive_target_overhead: f64,
-    adaptive_max_interval_us: u64,
-    adaptive_baseline: f64,
-    adaptive_p_stable_window_s: u32,
-    adaptive_p_stable_percentile: f64,
-    cpu_timer_enabled: bool,
-    cpu_timer_interval_ms: u64,
-) -> bool {
-    stack::set_options(stack::Options {
-        max_nframe,
-        max_threads,
-        adaptive_sampling,
-        adaptive_target_overhead,
-        adaptive_max_interval_us,
-        adaptive_baseline,
-        adaptive_p_stable_window_s,
-        adaptive_p_stable_percentile,
-        cpu_timer_enabled,
-        cpu_timer_interval_ms,
-        ..stack::Options::default()
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-#[pyfunction]
 fn initialize_agent(
     py: Python<'_>,
     application_name: String,
@@ -200,14 +169,6 @@ fn initialize_agent(
         );
         return false;
     }
-    if cpu_enabled && cpu_implementation == ProfilerImplementation::Stack && !oncpu {
-        log::error!(
-            target: "pyroscope-python",
-            "the Stack CPU profiler supports only oncpu=True"
-        );
-        return false;
-    }
-
     let backend_config = BackendConfig {
         report_thread_id,
         report_thread_name,
@@ -276,10 +237,6 @@ fn initialize_agent(
             max_nframe: mem_max_nframe,
             heap_sample_size: mem_heap_sample_size,
         },
-        stack::Config {
-            enabled: cpu_enabled && cpu_implementation == ProfilerImplementation::Stack,
-            oncpu,
-        },
     )
     .tags(tags)
     .runtime(runtime_name, runtime_version)
@@ -332,7 +289,6 @@ fn remove_thread_tag(key: String, value: String) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProfilerImplementation {
     PySpy = 0,
-    Stack = 1,
     /// Experimental: unwinds the python stack of the thread on the CPU inside a `SIGPROF`
     /// handler. CPython 3.11 to 3.15 only, no thread ids, names or line numbers.
     Signal = 2,
@@ -391,7 +347,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SignalTimer>()?;
     m.add_function(wrap_pyfunction!(initialize_logging, m)?)?;
     m.add_function(wrap_pyfunction!(initialize_agent, m)?)?;
-    m.add_function(wrap_pyfunction!(configure_experimental_stack_profiler, m)?)?;
     m.add_function(wrap_pyfunction!(drop_agent, m)?)?;
     m.add_function(wrap_pyfunction!(add_thread_tag, m)?)?;
     m.add_function(wrap_pyfunction!(remove_thread_tag, m)?)?;

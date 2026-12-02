@@ -39,7 +39,6 @@ func testPythonHTTPServer(t *testing.T, server string) {
 		{"py-spy", profileConfig{onCPU: true, gilOnly: true}},
 		{"signal-itimer", profileConfig{onCPU: true, signalTimer: "ITimer"}},
 		{"signal-ctimer", profileConfig{onCPU: true, signalTimer: "CTimer"}},
-		{"stack", profileConfig{onCPU: true, stack: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			skipUnlessProfiler(t, tc.cfg.profilerName())

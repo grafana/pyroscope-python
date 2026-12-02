@@ -11,15 +11,12 @@ import (
 
 func TestPythonProfilerCallbacks(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		cfg       profileConfig
-		stackWall bool
+		name string
+		cfg  profileConfig
 	}{
 		{name: "py-spy", cfg: profileConfig{onCPU: true, gilOnly: true}},
 		{name: "signal-itimer", cfg: profileConfig{onCPU: true, signalTimer: "ITimer"}},
 		{name: "signal-ctimer", cfg: profileConfig{onCPU: true, signalTimer: "CTimer"}},
-		{name: "stack", cfg: profileConfig{onCPU: true, stack: true}},
-		{name: "stack-wall", cfg: profileConfig{onCPU: true, stack: true}, stackWall: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			skipUnlessProfiler(t, tc.cfg.profilerName())
@@ -40,7 +37,6 @@ func TestPythonProfilerCallbacks(t *testing.T) {
 				"CANARY":                     canary,
 				"CPU_IMPLEMENTATION":         tc.cfg.implementation(),
 				"SIGNAL_TIMER":               timer,
-				"STACK_WALL":                 boolString(tc.stackWall),
 			})
 			// Finish the entire stress interval, including shutdown, before
 			// accepting a profile. Also reject recoverable sanitizer reports.
