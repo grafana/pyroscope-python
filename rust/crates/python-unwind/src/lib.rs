@@ -12,6 +12,10 @@
 //! crate; `pyroscope_python_thread_state` holds only the init-time search.
 //! Each record contains the interrupted thread's frames, innermost first, and its sampling-period count.
 //!
+//! The memory profiler's allocator hooks walk their own thread's chain with
+//! [`unwind_thread_state`], under the same recovery preconditions, without counting in
+//! [`METRICS`].
+//!
 //! Supports CPython 3.11 to 3.15, default (GIL) build, 64-bit targets. The offsets come from the
 //! checked-in layouts verified against the target CPython headers by `pyroscope-python-offsets`.
 //!
@@ -202,6 +206,17 @@ impl Metrics {
 /// Unwind errors are counted here; publishing the stack is the caller's responsibility.
 pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
     unwind_thread(thread_state::current(), frames, 1)
+}
+
+/// Like [`unwind`], for a thread state the caller already has, without counting errors in
+/// [`METRICS`], which describe the signal handler's samples. For a normal thread that walks
+/// its own frame chain, such as the memory profiler's allocator hooks, under the same recovery
+/// preconditions as [`unwind`]. A `tstate` of 0 fails with [`Error::NoThreadState`].
+pub fn unwind_thread_state(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+    if tstate == 0 {
+        return Err(Error::NoThreadState);
+    }
+    walk(tstate, frames)
 }
 
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {

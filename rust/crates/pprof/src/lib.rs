@@ -476,6 +476,7 @@ pub mod ffi {
     use std::ffi::c_int;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct FFIFrame {
         pub function_name: FFIInternedString,
         pub file_name: FFIInternedString,
@@ -491,6 +492,7 @@ pub mod ffi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct FFIInternedString {
         pub index: u32,
     }

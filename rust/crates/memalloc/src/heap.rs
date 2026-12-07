@@ -51,7 +51,7 @@
 use crate::Sink;
 use crate::reentrant::ReentrantGuard;
 use crate::rng::MinstdRand;
-use crate::traceback::{TRACEBACK_ARRAY_MAX_COUNT, Traceback};
+use crate::traceback::{StackReader, TRACEBACK_ARRAY_MAX_COUNT, Traceback};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use hashbrown::HashMap;
 
@@ -88,6 +88,8 @@ pub(crate) struct HeapTracker {
     /// Recycled tracebacks, moved to and from `allocs` as boxes like upstream's `unique_ptr`s.
     #[allow(clippy::vec_box, reason = "boxes move between `allocs` and the pool")]
     pool: Vec<Box<Traceback>>,
+    /// Taken while a sampled allocation collects its stack outside the tracker borrow.
+    reader: Option<Box<StackReader>>,
     sink: &'static dyn Sink,
 }
 
@@ -106,6 +108,7 @@ impl HeapTracker {
             allocated_memory: 0,
             cap_drops: 0,
             pool: Vec::with_capacity(POOL_CAPACITY),
+            reader: Some(Box::new(StackReader::new())),
             sink,
         }
     }
@@ -162,6 +165,10 @@ impl HeapTracker {
         }
     }
 
+    /// Out of line: only frees of sampled allocations get here, and inlining it would give every
+    /// free hook its stack frame.
+    #[cold]
+    #[inline(never)]
     fn pool_put(&mut self, mut traceback: Box<Traceback>) {
         if self.pool.len() < POOL_CAPACITY {
             traceback.sample.clear();
@@ -346,21 +353,30 @@ unsafe fn track_sampled(
     // allocated since the last sample, including this one, which will tend to be larger for
     // large allocations and smaller for small allocations, and close to the average sampling
     // interval so that the sum of sampled live allocations stays close to the actual heap size.
-    let Some((pooled, sink, sample_size)) =
-        with_instance(|tracker| (tracker.pool.pop(), tracker.sink, tracker.sample_size))
-    else {
+    let Some((pooled, reader, sink, sample_size)) = with_instance(|tracker| {
+        (
+            tracker.pool.pop(),
+            tracker.reader.take(),
+            tracker.sink,
+            tracker.sample_size,
+        )
+    }) else {
+        return;
+    };
+    // The reentrancy guard keeps the reader from being taken twice.
+    let Some(mut reader) = reader else {
         return;
     };
     let weighted_size = allocated_memory as usize;
-    // Walk the stack outside the tracker borrow: it interns strings through the sink.
+    // Collect the stack outside the tracker borrow: it interns strings through the sink.
     let mut traceback = match pooled {
         Some(mut traceback) => {
             // SAFETY: the caller's contract.
-            unsafe { traceback.init_sample(size, weighted_size, max_nframe, sink) };
+            unsafe { traceback.init_sample(size, weighted_size, max_nframe, &mut reader, sink) };
             traceback
         }
         // SAFETY: the caller's contract.
-        None => unsafe { Traceback::new(size, weighted_size, max_nframe, sink) },
+        None => unsafe { Traceback::new(size, weighted_size, max_nframe, &mut reader, sink) },
     };
 
     // Export the allocation sample right away instead of holding it.
@@ -384,7 +400,10 @@ unsafe fn track_sampled(
         .push_heap(weighted_size, heap_count as usize);
 
     // If the tracker is gone, the traceback is dropped.
-    with_instance(|tracker| tracker.add_sample(ptr as usize, traceback));
+    with_instance(|tracker| {
+        tracker.reader = Some(reader);
+        tracker.add_sample(ptr as usize, traceback);
+    });
 }
 
 #[cfg(test)]

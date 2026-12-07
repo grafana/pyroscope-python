@@ -1,19 +1,40 @@
-//! A sampled allocation's stack and values. Port of `_memalloc_tb.cpp`.
+//! A sampled allocation's stack and values. Port of `_memalloc_tb.cpp`, collecting the stack
+//! with the signal sampler's walker and resolver instead of upstream's own frame walk.
 
 use crate::Sink;
-use crate::frame;
 use crate::sample::Sample;
+use pyroscope_pprof::StringTable;
+use pyroscope_pprof::ffi::FFIFrame;
+use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
+use pyroscope_python_unwind::{Error, Frame, MAX_FRAMES, unwind_thread_state};
 
 /// The maximum number of frames collected for a traceback, limited by the backend's maximum
-/// accepted frame count.
+/// accepted frame count. The walker visits at most [`MAX_FRAMES`] frames, so a smaller
+/// `max_nframe` is the effective limit.
 pub const TRACEBACK_MAX_NFRAME: u16 = 600;
-
-/// Hard cap on raw frame-chain traversal, separate from [`TRACEBACK_MAX_NFRAME`] so skipped or
-/// malformed frames cannot leave the allocator-hook walk effectively unbounded.
-pub(crate) const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 
 /// The maximum number of tracked allocations (live heap samples).
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
+
+/// The frame appended when frames were dropped, and the only frame of a stack deeper than the
+/// walker visits. Upstream appends `"<N frame(s) omitted>"`; this appends one countless marker.
+pub const TRUNCATED_MARKER: &str = "<truncated>";
+
+/// The walker's frame buffer and the resolver's decoding storage, allocated once per profiler
+/// session, outside the hooks' hot path.
+pub(crate) struct StackReader {
+    frames: Vec<Frame>,
+    resolver: Resolver<PYO3Types>,
+}
+
+impl StackReader {
+    pub(crate) fn new() -> Self {
+        Self {
+            frames: vec![Frame::default(); MAX_FRAMES],
+            resolver: Resolver::new(Lines::LastInstruction),
+        }
+    }
+}
 
 pub(crate) struct Traceback {
     pub(crate) sample: Sample,
@@ -25,11 +46,12 @@ impl Traceback {
     ///
     /// # Safety
     /// The GIL must be held, from inside the allocator hook or with the calling thread's frame
-    /// chain otherwise live.
+    /// chain otherwise live, under the recovery preconditions of [`crate::start`].
     pub(crate) unsafe fn new(
         size: usize,
         weighted_size: usize,
         max_nframe: u16,
+        reader: &mut StackReader,
         sink: &dyn Sink,
     ) -> Box<Self> {
         let mut traceback = Box::new(Self {
@@ -37,7 +59,7 @@ impl Traceback {
         });
         if max_nframe != 0 {
             // SAFETY: the caller's contract.
-            unsafe { traceback.init_sample(size, weighted_size, max_nframe, sink) };
+            unsafe { traceback.init_sample(size, weighted_size, max_nframe, reader, sink) };
         }
         traceback
     }
@@ -52,6 +74,7 @@ impl Traceback {
         size: usize,
         weighted_size: usize,
         max_nframe: u16,
+        reader: &mut StackReader,
         sink: &dyn Sink,
     ) {
         // Size 0 allocations are legal and can be sampled, e.g. when an allocation made while
@@ -62,67 +85,78 @@ impl Traceback {
         // Upstream pushes the allocator domain and the thread id here. Pyroscope exports neither.
 
         // SAFETY: the caller's contract.
-        unsafe { push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe, sink) };
+        unsafe { push_stacktrace(&mut self.sample, max_nframe, reader, sink) };
     }
 }
 
-/// Collects frames from the current thread's frame chain and pushes them to `sample`.
+/// The single frame that stands for a stack the walker could not collect. The sample keeps its
+/// weight under it, so the profile totals stay unbiased.
+fn unwind_error_marker(error: Error) -> &'static str {
+    match error {
+        // Upstream's markers for these two.
+        Error::NoThreadState => "<no thread state>",
+        Error::EmptyStack => "<no Python frames>",
+        Error::Truncated => TRUNCATED_MARKER,
+        Error::Read => "<unreadable frame>",
+        Error::InvalidCodeType => "<invalid code object>",
+        Error::InvalidFrameOwner => "<invalid frame owner>",
+    }
+}
+
+/// A marker frame, with the marker as both function and file name.
+fn marker(strings: &mut StringTable, name: &str) -> FFIFrame {
+    let id = strings.add(name);
+    FFIFrame {
+        function_name: (&id).into(),
+        file_name: (&id).into(),
+        line: 0,
+    }
+}
+
+/// Collects the calling thread's frames, innermost first, keeping at most `max_nframe` and a
+/// [`TRUNCATED_MARKER`] when there were more, and pushes them to `sample`.
 ///
-/// Reads frame pointers directly (borrowed, no refcount change) instead of
-/// `PyThreadState_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetCode`, which return new
-/// references: inside the allocator hook each `Py_INCREF` / `Py_DECREF` pair could itself
-/// allocate or free, re-entering the hook.
+/// The walker reads frame and code pointers without changing refcounts: inside the allocator
+/// hook each `Py_INCREF` / `Py_DECREF` pair could itself allocate or free, re-entering the hook.
 ///
 /// # Safety
 /// As for [`Traceback::new`].
-unsafe fn push_stacktrace_to_sample_no_refcount(
+unsafe fn push_stacktrace(
     sample: &mut Sample,
     max_nframe: u16,
+    reader: &mut StackReader,
     sink: &dyn Sink,
 ) {
     // Upstream calls PyThreadState_Get, which aborts the process when there is no thread state.
     // The unchecked variant keeps the hook alive and reports the condition as a frame instead.
     // SAFETY: reads the calling thread's thread-state pointer.
-    let tstate = unsafe { pyo3_ffi::compat::PyThreadState_GetUnchecked() };
-    if tstate.is_null() {
-        sample.push_frame(sink, "<no thread state>", "<unknown>", 0);
-        return;
-    }
-
-    // SAFETY: the calling thread's live thread state, with the GIL held.
-    let mut current = unsafe { frame::frame_from_tstate(tstate) };
-    if current.is_null() {
-        sample.push_frame(sink, "<no Python frames>", "<unknown>", 0);
-        return;
-    }
-
-    let mut pushed_frames = 0u16;
-    let mut walked_frames = 0usize;
-    while !current.is_null() {
-        // Safety cap on raw traversal, independent of emitted frames.
-        walked_frames += 1;
-        if walked_frames > TRACEBACK_MAX_WALKED_NFRAME {
-            sample.incr_dropped_frames();
-            break;
-        }
-        // Once the frame cap is reached, record that deeper frames were omitted and stop before
-        // doing more line-number or filename work.
-        if pushed_frames >= max_nframe {
-            sample.incr_dropped_frames();
-            break;
-        }
-
-        // SAFETY: `current` is on the calling thread's live chain; the GIL keeps it and its
-        // code object alive for the duration of the walk.
-        unsafe {
-            if let Some(code) = frame::code_if_not_skip(current) {
-                let name = frame::unicode_to_str_no_alloc(frame::code_name(code));
-                let filename = frame::unicode_to_str_no_alloc(frame::code_filename(code));
-                let line = frame::lineno(current, code);
-                sample.push_frame(sink, name, filename, line);
-                pushed_frames += 1;
+    let tstate = unsafe { pyo3_ffi::compat::PyThreadState_GetUnchecked() } as usize;
+    let StackReader { frames, resolver } = reader;
+    let stack = unwind_thread_state(tstate, frames);
+    sink.with_strings(&mut |strings| {
+        let stack = match stack {
+            Ok(stack) => stack,
+            Err(error) => {
+                sample.push_frame(marker(strings, unwind_error_marker(error)));
+                return;
             }
-            current = frame::previous(current);
+        };
+        let kept = &stack[..stack.len().min(usize::from(max_nframe))];
+        // Count 0: the signal sampler's metrics describe its own samples.
+        match resolver.resolve_stack(kept, 0, strings) {
+            Ok(resolved) => {
+                for frame in resolved {
+                    // -1 means no source line; profiles carry 0 there, like the CPU profile's.
+                    sample.push_frame(FFIFrame {
+                        line: frame.line.max(0),
+                        ..*frame
+                    });
+                }
+                if kept.len() < stack.len() {
+                    sample.push_frame(marker(strings, TRUNCATED_MARKER));
+                }
+            }
+            Err(_) => sample.push_frame(marker(strings, "<unresolved frames>")),
         }
-    }
+    });
 }

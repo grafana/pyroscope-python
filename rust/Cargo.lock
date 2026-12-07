@@ -1582,11 +1582,14 @@ name = "pyroscope-memalloc"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.1",
+ "kindasafe_init",
  "pyo3",
  "pyo3-build-config",
  "pyo3-ffi",
  "pyroscope-pprof",
  "pyroscope-python-offsets",
+ "pyroscope-python-resolve",
+ "pyroscope-python-unwind",
 ]
 
 [[package]]

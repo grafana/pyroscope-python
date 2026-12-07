@@ -14,7 +14,17 @@ pub fn start(_py: Python<'_>, config: &Config) -> PyResult<()> {
     if !config.enabled {
         return Ok(());
     }
-    // SAFETY: the Python token proves the GIL is held.
+    // The hooks walk and resolve stacks through kindasafe, like the signal sampler.
+    // SAFETY: kindasafe serializes and caches initialization, including failures. SDK users
+    // must coordinate other SIGSEGV/SIGBUS users during installation, preserve the installed
+    // handlers across profiler restarts, and keep chained callbacks compatible and loaded, as
+    // documented in README.md and the unwinder.
+    unsafe { kindasafe_init::init() }.map_err(|error| {
+        PyRuntimeError::new_err(format!(
+            "failed to install memory fault handlers: {error:?}"
+        ))
+    })?;
+    // SAFETY: the Python token proves the GIL is held, and recovery was installed above.
     unsafe {
         pyroscope_memalloc::start(
             config.max_nframe,
@@ -50,8 +60,8 @@ pub fn dump_pprof(heap_sample_size: u64, time_range: &TimeRange) -> Option<Vec<u
 }
 
 mod implementation {
-    use crate::encode::pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
-    use crate::encode::pprof::{MemoryProfile, PProfBuilder};
+    use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
+    use crate::encode::pprof::{MemoryProfile, PProfBuilder, StringTable};
     use crate::forksafety::LeakableMutex;
     use crate::utils::TimeRange;
     use prost::Message;
@@ -68,8 +78,10 @@ mod implementation {
     pub(super) static SINK: Sink = Sink;
 
     impl pyroscope_memalloc::Sink for Sink {
-        fn intern(&self, s: &str) -> FFIInternedString {
-            crate::encode::interner::intern(s)
+        fn with_strings(&self, f: &mut dyn FnMut(&mut StringTable)) {
+            if let Ok(mut strings) = crate::encode::interner::string_table().lock() {
+                f(&mut strings);
+            }
         }
 
         fn push(&self, frames: &[FFIFrame], values: &FFISampleValues) {

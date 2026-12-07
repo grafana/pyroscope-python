@@ -77,11 +77,9 @@ static void write_layouts(void) {
 #else
     print_usize("INSTR", offsetof(_PyInterpreterFrame, instr_ptr));
 #endif
-    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
-    fprintf(out, "pub const FRAME_OWNED_BY_THREAD: u8 = %d;\n", FRAME_OWNED_BY_THREAD);
-    fprintf(out, "pub const FRAME_OWNED_BY_GENERATOR: u8 = %d;\n", FRAME_OWNED_BY_GENERATOR);
     // 3.11 has no frames owned by the C stack: its entry frames are Python frames.
 #if PY_VERSION_HEX >= 0x030c0000
+    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
 #if PY_VERSION_HEX < 0x030f0000
     fprintf(out, "pub const FRAME_OWNED_BY_CSTACK: u8 = %d;\n", FRAME_OWNED_BY_CSTACK);
 #endif
@@ -90,15 +88,10 @@ static void write_layouts(void) {
 #endif
 #endif
     print_usize("CO_FILENAME", offsetof(PyCodeObject, co_filename));
-    print_usize("CO_NAME", offsetof(PyCodeObject, co_name));
     print_usize("CO_QUALNAME", offsetof(PyCodeObject, co_qualname));
     print_usize("CO_FIRSTLINENO", offsetof(PyCodeObject, co_firstlineno));
     print_usize("CO_LINETABLE", offsetof(PyCodeObject, co_linetable));
     print_usize("CO_CODE_ADAPTIVE", offsetof(PyCodeObject, co_code_adaptive));
-#if PY_VERSION_HEX < 0x030c0000
-    // _PyFrame_IsIncomplete on 3.11 compares prev_instr with the first traceable instruction.
-    print_usize("CO_FIRSTTRACEABLE", offsetof(PyCodeObject, _co_firsttraceable));
-#endif
     print_usize("UNICODE_LENGTH", offsetof(PyASCIIObject, length));
     print_usize("UNICODE_STATE", offsetof(PyASCIIObject, state));
     print_usize("ASCII_SIZE", sizeof(PyASCIIObject));

@@ -52,6 +52,15 @@ fn decode_unicode(
         return Err(Error::Length);
     }
     result.clear();
+    if ascii {
+        // Most names: one validation pass and one copy instead of a char at a time.
+        if !bytes.is_ascii() {
+            return Err(Error::Unicode);
+        }
+        // SAFETY: ASCII bytes are valid UTF-8.
+        result.push_str(unsafe { core::str::from_utf8_unchecked(bytes) });
+        return Ok(());
+    }
     for unit in bytes.chunks_exact(kind) {
         let codepoint = match kind {
             1 => u32::from(unit[0]),

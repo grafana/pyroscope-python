@@ -16,8 +16,11 @@ hashbrown = "0.17.1"
 pyo3-ffi.workspace = true
 pyroscope-pprof = { path = "../pprof" }
 pyroscope-python-offsets = { path = "../python-offsets" }
+pyroscope-python-resolve = { path = "../python-resolve" }
+pyroscope-python-unwind = { path = "../python-unwind" }
 
 [dev-dependencies]
+kindasafe_init.workspace = true
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 
 [build-dependencies]

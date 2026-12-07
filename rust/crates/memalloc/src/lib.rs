@@ -6,11 +6,15 @@
 //! | this file     | `_memalloc.cpp`: allocator hooks, start and stop              |
 //! | [`heap`]      | `_memalloc_heap.cpp`: sampling and the live-allocation table  |
 //! | `traceback`   | `_memalloc_tb.cpp`: stack collection                          |
-//! | `frame`       | `profiling_helpers/frame_accessors.h`, `_memalloc_frame.h`    |
-//! | `linetable`   | `profiling_helpers/linetable_parser.h`                        |
 //! | `reentrant`   | `_memalloc_reentrant.h`                                       |
 //! | `sample`      | `Pyroscope::Sample` of the former dd-trace-py fork             |
 //! | `rng`         | libstdc++'s `minstd_rand` and `exponential_distribution`      |
+//!
+//! Unlike upstream, the stack of a sampled allocation comes from the signal sampler's walker
+//! (`pyroscope_python_unwind`) and resolver (`pyroscope_python_resolve`), which read through
+//! kindasafe. Their rules apply: an invalid frame owner or code object, a chain longer than
+//! the walker visits, or a failed resolution replaces the whole stack with one marker frame,
+//! and names are decoded from any Unicode representation.
 //!
 //! [`start`] wraps the `PYMEM_DOMAIN_OBJ` allocator, and from CPython 3.12 optionally
 //! `PYMEM_DOMAIN_MEM`. Allocations are sampled by bytes allocated with a Poisson process of
@@ -32,30 +36,28 @@
 #[cfg(any(PyPy, GraalPy, Py_GIL_DISABLED, Py_LIMITED_API))]
 compile_error!("memalloc requires a default GIL CPython build with the full C API");
 
-mod frame;
 mod heap;
-mod linetable;
 mod reentrant;
 mod rng;
 mod sample;
 mod traceback;
 
 pub use heap::MAX_HEAP_SAMPLE_SIZE;
-pub use sample::TRUNCATED_MARKER;
-pub use traceback::TRACEBACK_MAX_NFRAME;
+pub use traceback::{TRACEBACK_MAX_NFRAME, TRUNCATED_MARKER};
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering};
 use pyo3_ffi::{PyMem_GetAllocator, PyMem_SetAllocator, PyMemAllocatorDomain, PyMemAllocatorEx};
-use pyroscope_pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
+use pyroscope_pprof::StringTable;
+use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};
 
 /// Where samples go. Called with the GIL held from inside the allocator hooks, so it must not
 /// allocate through CPython's `PyMem_*` / `PyObject_*` allocators or run Python code.
 pub trait Sink: Sync {
-    /// Interns a function or file name.
-    fn intern(&self, s: &str) -> FFIInternedString;
-    /// Receives one sample: frames leaf first, interned by [`Sink::intern`].
+    /// Runs `f` with the table that the names of pushed frames are interned in.
+    fn with_strings(&self, f: &mut dyn FnMut(&mut StringTable));
+    /// Receives one sample: frames leaf first, interned in [`Sink::with_strings`]'s table.
     fn push(&self, frames: &[FFIFrame], values: &FFISampleValues);
 }
 
@@ -382,7 +384,10 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
 /// `enable_mem_domain` also hooks `PYMEM_DOMAIN_MEM` on CPython 3.12+ and is ignored before.
 ///
 /// # Safety
-/// The GIL must be held.
+/// The GIL must be held. kindasafe recovery must have been initialized successfully, and its
+/// `SIGSEGV`/`SIGBUS` handlers must stay installed and those signals unblocked on every thread
+/// that allocates while the profiler runs: a sampled allocation walks and resolves its stack
+/// through kindasafe, and a failed read can crash the process if these do not hold.
 pub unsafe fn start(
     max_nframe: u16,
     heap_sample_size: u64,

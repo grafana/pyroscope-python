@@ -34,8 +34,9 @@
 
 ## Memory profiler
 
-- `rust/crates/memalloc` is a Rust port of dd-trace-py's memalloc (`_memalloc*.cpp`). Keep it close to upstream: same module split, sampling math, weights, caps and hook behavior. Port upstream fixes rather than redesigning.
+- `rust/crates/memalloc` is a Rust port of dd-trace-py's memalloc (`_memalloc*.cpp`). Keep it close to upstream: same module split, sampling math, weights, caps and hook behavior. Port upstream fixes rather than redesigning. The exception is stack collection, which uses the signal sampler's walker and resolver.
 - The allocator hooks run with the GIL held inside `PyObject_*`/`PyMem_*`. Nothing they call may allocate through CPython's allocators, touch refcounts, or run Python code. The `Sink` must not either.
 - The hooks are process-wide, and from CPython 3.12 subinterpreters with their own GIL run them concurrently. Only threads of the main interpreter may touch the heap tracker; keep the interpreter check in the hooks.
-- The hooks read the calling thread's own frame chain with direct loads under the GIL, at the `python-offsets` layouts. They are not kindasafe reads and need no recovery handlers.
+- A sampled allocation walks its own thread's frame chain with `python_unwind::unwind_thread_state`, given the hook's thread state, and resolves it with `python-resolve`, both through kindasafe. Memory profiler start initializes recovery, and the fault recovery contract above applies to every thread that allocates while profiling.
+- Do not count memory profiler stacks in `python_unwind::METRICS` (use `unwind_thread_state` and a resolve count of 0): those counts become the CPU profile's dropped samples. A stack the walker or resolver rejects keeps its weight under one marker frame.
 - Sampling draws are a bit-exact port of libstdc++'s `minstd_rand` and `exponential_distribution`. Keep `rng.rs`'s reference test passing.

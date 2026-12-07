@@ -4,18 +4,12 @@
 //! stood in for upstream's libdatadog-backed `Datadog::Sample`.
 
 use crate::Sink;
-use pyroscope_pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
-
-/// The frame appended once when frames were dropped. Upstream appends
-/// `"<N frame(s) omitted>"`; this appends one countless marker.
-pub const TRUNCATED_MARKER: &str = "<truncated>";
+use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};
 
 pub(crate) struct Sample {
     /// Leaf first.
     frames: Vec<FFIFrame>,
-    max_nframes: usize,
     values: FFISampleValues,
-    truncated: bool,
 }
 
 const ZERO: FFISampleValues = FFISampleValues {
@@ -30,39 +24,17 @@ impl Sample {
         Self {
             // One extra slot for the truncation marker.
             frames: Vec::with_capacity(max_nframes + 1),
-            max_nframes,
             values: ZERO,
-            truncated: false,
         }
     }
 
-    fn push_frame_ids(
-        &mut self,
-        function_name: FFIInternedString,
-        file_name: FFIInternedString,
-        line: i32,
-    ) {
-        self.frames.push(FFIFrame {
-            function_name,
-            file_name,
-            line,
-        });
+    pub(crate) fn push_frame(&mut self, frame: FFIFrame) {
+        self.frames.push(frame);
     }
 
-    pub(crate) fn push_frame(
-        &mut self,
-        sink: &dyn Sink,
-        function_name: &str,
-        file_name: &str,
-        line: i32,
-    ) {
-        if self.frames.len() >= self.max_nframes {
-            self.incr_dropped_frames();
-            return;
-        }
-        let function_name = sink.intern(function_name);
-        let file_name = sink.intern(file_name);
-        self.push_frame_ids(function_name, file_name, line);
+    #[cfg(test)]
+    fn push_frames(&mut self, frames: &[FFIFrame]) {
+        self.frames.extend_from_slice(frames);
     }
 
     pub(crate) fn push_alloc(&mut self, size: usize, count: usize) {
@@ -83,39 +55,19 @@ impl Sample {
     pub(crate) fn clear(&mut self) {
         self.values = ZERO;
         self.frames.clear();
-        self.truncated = false;
     }
 
-    /// Hands the sample to the sink. The first export after frames were dropped appends the
-    /// truncation marker, which then stays for later (heap) exports of the same sample.
-    pub(crate) fn export_sample(&mut self, sink: &dyn Sink) {
-        if self.truncated {
-            let id = sink.intern(TRUNCATED_MARKER);
-            let file = FFIInternedString { index: id.index };
-            self.push_frame_ids(id, file, 0);
-            self.truncated = false;
-        }
+    /// Hands the sample to the sink.
+    pub(crate) fn export_sample(&self, sink: &dyn Sink) {
         sink.push(&self.frames, &self.values);
-    }
-
-    pub(crate) fn incr_dropped_frames(&mut self) {
-        self.truncated = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn frames(&self) -> &[FFIFrame] {
-        &self.frames
-    }
-
-    #[cfg(test)]
-    pub(crate) fn values(&self) -> &FFISampleValues {
-        &self.values
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyroscope_pprof::StringTable;
+    use pyroscope_pprof::ffi::FFIInternedString;
     use std::sync::Mutex;
 
     /// Pushed frames as (function, file, line) ids, and the four values.
@@ -123,20 +75,12 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
-        strings: Mutex<Vec<String>>,
         pushed: Mutex<Vec<Pushed>>,
     }
 
     impl Sink for Recorder {
-        fn intern(&self, s: &str) -> FFIInternedString {
-            let mut strings = self.strings.lock().unwrap();
-            let index = strings.iter().position(|x| x == s).unwrap_or_else(|| {
-                strings.push(s.to_owned());
-                strings.len() - 1
-            });
-            FFIInternedString {
-                index: index as u32,
-            }
+        fn with_strings(&self, f: &mut dyn FnMut(&mut StringTable)) {
+            f(&mut StringTable::new());
         }
 
         fn push(&self, frames: &[FFIFrame], values: &FFISampleValues) {
@@ -155,50 +99,36 @@ mod tests {
         }
     }
 
+    fn frame(name: u32, file: u32, line: i32) -> FFIFrame {
+        FFIFrame {
+            function_name: FFIInternedString { index: name },
+            file_name: FFIInternedString { index: file },
+            line,
+        }
+    }
+
     #[test]
-    fn truncation_appends_one_marker_that_persists_across_exports() {
+    fn exports_frames_with_alloc_then_heap_values_and_clears() {
         let sink = Recorder::default();
         let mut sample = Sample::new(2);
-        sample.push_frame(&sink, "leaf", "a.py", 3);
-        sample.push_frame(&sink, "mid", "a.py", 2);
-        sample.push_frame(&sink, "root", "a.py", 1);
+        sample.push_frames(&[frame(1, 2, 3), frame(4, 2, 1)]);
         sample.push_alloc(100, 2);
         sample.export_sample(&sink);
         sample.reset_alloc();
         sample.push_heap(100, 1);
         sample.export_sample(&sink);
-
-        let strings = sink.strings.lock().unwrap().clone();
-        let name = |i: u32| strings[i as usize].as_str();
-        let pushed = sink.pushed.lock().unwrap();
-        assert_eq!(pushed.len(), 2);
-        for (frames, _) in pushed.iter() {
-            let frames: Vec<_> = frames
-                .iter()
-                .map(|&(f, file, line)| (name(f), name(file), line))
-                .collect();
-            assert_eq!(
-                frames,
-                [
-                    ("leaf", "a.py", 3),
-                    ("mid", "a.py", 2),
-                    (TRUNCATED_MARKER, TRUNCATED_MARKER, 0)
-                ]
-            );
-        }
-        assert_eq!(pushed[0].1, [100, 2, 0, 0]);
-        assert_eq!(pushed[1].1, [0, 0, 100, 1]);
-        assert_eq!(sample.frames().len(), 3);
-        assert_eq!(sample.values().heap_space, 100);
-        drop(pushed);
-
         sample.clear();
-        assert!(sample.frames().is_empty());
-        assert_eq!(sample.values().heap_space, 0);
         sample.export_sample(&sink);
-        assert!(
-            sink.pushed.lock().unwrap()[2].0.is_empty(),
-            "clear resets truncation"
+
+        let pushed = sink.pushed.lock().unwrap();
+        let frames = vec![(1, 2, 3), (4, 2, 1)];
+        assert_eq!(
+            *pushed,
+            [
+                (frames.clone(), [100, 2, 0, 0]),
+                (frames, [0, 0, 100, 1]),
+                (vec![], [0, 0, 0, 0]),
+            ]
         );
     }
 }

@@ -4,7 +4,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyroscope_memalloc::{Sink, StartError, TRUNCATED_MARKER};
-use pyroscope_pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
+use pyroscope_pprof::StringTable;
+use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -116,24 +117,14 @@ fn line(marker: &str) -> i32 {
 }
 
 /// The frames of a list comprehension at `line` in `function`: before 3.12 (PEP 709) the
-/// comprehension is its own function, called from the same line.
-/// Names are qualnames as the profiler reports them: non-ASCII ones become `<non-ascii>`.
+/// comprehension is its own function, called from the same line. Names are qualnames.
 fn comprehension(function: &'static str, line: i32) -> Vec<(&'static str, i32)> {
-    let reported = |name: String| -> &'static str {
-        if name.is_ascii() {
-            Box::leak(name.into_boxed_str())
-        } else {
-            "<non-ascii>"
-        }
-    };
-    let outer = (reported(function.to_owned()), line);
+    let outer = (function, line);
     if cfg!(Py_3_12) {
         vec![outer]
     } else {
-        vec![
-            outer,
-            (reported(format!("{function}.<locals>.<listcomp>")), line),
-        ]
+        let inner: &'static str = Box::leak(format!("{function}.<locals>.<listcomp>").into());
+        vec![outer, (inner, line)]
     }
 }
 
@@ -143,35 +134,34 @@ struct Recorded {
     values: [usize; 4],
 }
 
-#[derive(Default)]
 struct Recording {
-    strings: Vec<String>,
-    ids: Vec<(String, u32)>,
+    strings: Option<StringTable>,
     samples: Vec<Recorded>,
+}
+
+impl Recording {
+    fn strings(&mut self) -> &mut StringTable {
+        self.strings.get_or_insert_with(StringTable::new)
+    }
 }
 
 struct TestSink(Mutex<Recording>);
 
 impl Sink for TestSink {
-    fn intern(&self, s: &str) -> FFIInternedString {
-        let mut recording = self.0.lock().unwrap();
-        if let Some((_, index)) = recording.ids.iter().find(|(id, _)| id == s) {
-            return FFIInternedString { index: *index };
-        }
-        let index = recording.strings.len() as u32;
-        recording.strings.push(s.to_owned());
-        recording.ids.push((s.to_owned(), index));
-        FFIInternedString { index }
+    fn with_strings(&self, f: &mut dyn FnMut(&mut StringTable)) {
+        f(self.0.lock().unwrap().strings());
     }
 
     fn push(&self, frames: &[FFIFrame], values: &FFISampleValues) {
         let mut recording = self.0.lock().unwrap();
+        let mut names = Vec::new();
+        recording.strings().clone_pprof_table(&mut names);
         let frames = frames
             .iter()
             .map(|f| {
                 (
-                    recording.strings[f.function_name.index as usize].clone(),
-                    recording.strings[f.file_name.index as usize].clone(),
+                    names[f.function_name.index as usize].clone(),
+                    names[f.file_name.index as usize].clone(),
                     f.line,
                 )
             })
@@ -189,8 +179,7 @@ impl Sink for TestSink {
 }
 
 static SINK: TestSink = TestSink(Mutex::new(Recording {
-    strings: Vec::new(),
-    ids: Vec::new(),
+    strings: None,
     samples: Vec::new(),
 }));
 
@@ -233,8 +222,9 @@ impl Profile {
                 .rev()
                 .map(|(name, file, line)| {
                     let known = file == FILENAME
-                        || (name == TRUNCATED_MARKER && file == TRUNCATED_MARKER)
-                        || file == "<unknown>"
+                        // Marker frames, such as <truncated> or <no Python frames> for the
+                        // harness's own allocations outside Python calls.
+                        || (name.starts_with('<') && file == name && *line == 0)
                         || file.ends_with(".py")
                         // CPython 3.12 and 3.13 run a Python __init__ called by type.__call__
                         // above a shim frame of the `_Py_InitCleanup` code object, owned by the
@@ -326,8 +316,15 @@ fn getsizeof(py: Python<'_>, object: &Bound<'_, PyAny>) -> usize {
 
 struct Started;
 
+/// Installs kindasafe's recovery handlers, a precondition of `start`.
+fn recovery() {
+    // SAFETY: the tests install no other SIGSEGV/SIGBUS handlers; initialization is cached.
+    unsafe { kindasafe_init::init() }.expect("kindasafe recovery");
+}
+
 impl Started {
     fn new(_py: Python<'_>, max_nframe: u16, heap_sample_size: u64, mem_domain: bool) -> Self {
+        recovery();
         take_samples();
         // SAFETY: the GIL is held.
         unsafe { pyroscope_memalloc::start(max_nframe, heap_sample_size, mem_domain, &SINK) }
@@ -357,6 +354,7 @@ fn gc_collect(py: Python<'_>) {
 #[test]
 fn start_validates_arguments_and_rejects_a_second_start() {
     let _serial = serial();
+    recovery();
     Python::attach(|_py| {
         // SAFETY: the GIL is held.
         unsafe {
@@ -531,6 +529,34 @@ fn deep_stacks_keep_the_innermost_frames_and_a_marker() {
     });
 }
 
+/// A stack deeper than the walker visits has the marker as its only frame, and keeps the
+/// weight the same workload has at a shallow depth.
+#[test]
+fn stacks_deeper_than_the_walker_visits_are_a_marker() {
+    let _serial = serial();
+    Python::attach(|py| {
+        let ns = workload(py);
+        let profile = |depth: usize| {
+            let started = Started::new(py, 8, 1024, true);
+            call(&ns, "recurse", (depth, 5000usize, 512usize));
+            let samples = take_samples();
+            drop(started);
+            Profile::new(&samples, ALLOC_SPACE)
+        };
+        let shallow = profile(40);
+        let deep = profile(pyroscope_python_unwind::MAX_FRAMES + 50);
+        let marker = [(TRUNCATED_MARKER, 0)];
+        deep.assert_share(&marker, 0.97);
+        let (observed, expected) = (deep.weight(&marker) as f64, shallow.total as f64);
+        assert!(
+            (observed / expected - 1.0).abs() < 0.05,
+            "{observed} vs {expected} at a shallow depth\n{}\n{}",
+            deep.dump(),
+            shallow.dump()
+        );
+    });
+}
+
 /// Threads started with `_thread` have exactly the worker's frame; the four workers allocate
 /// the same amount, two each with worker_a and worker_b.
 #[test]
@@ -627,7 +653,7 @@ fn mem_domain_allocations_follow_the_setting() {
 }
 
 #[test]
-fn non_ascii_names_are_replaced() {
+fn non_ascii_names_are_decoded() {
     let _serial = serial();
     Python::attach(|py| {
         let ns = workload(py);
