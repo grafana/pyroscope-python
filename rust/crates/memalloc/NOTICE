@@ -1,0 +1,8 @@
+pyroscope-memalloc is a Rust port of the memory profiler (memalloc) of
+Datadog dd-trace-py, used here under the Apache License, Version 2.0:
+https://github.com/DataDog/dd-trace-py/tree/main/ddtrace/profiling/collector
+
+Datadog dd-trace-py
+Copyright 2016-Present Datadog, Inc.
+
+This product includes software developed at Datadog, Inc. (https://www.datadoghq.com/).

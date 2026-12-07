@@ -13,12 +13,6 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[repr(C)]
-pub enum PprofBuilderType {
-    Memory,
-}
-
 /// What a `PProfBuilder` is building: the sample types it emits, and the value
 /// layout of one accumulated row.
 pub trait ProfileKind {
@@ -479,19 +473,13 @@ impl StringTable {
 }
 
 pub mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::c_int;
 
     #[repr(C)]
     pub struct FFIFrame {
         pub function_name: FFIInternedString,
         pub file_name: FFIInternedString,
         pub line: c_int,
-    }
-
-    #[repr(C)]
-    pub struct FFIStringView {
-        pub data: *const c_char,
-        pub len: usize,
     }
 
     #[repr(C)]

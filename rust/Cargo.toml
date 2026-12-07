@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/memalloc",
     "crates/python-offsets",
     "crates/python-thread-state",
     "crates/python-unwind",
@@ -32,6 +33,7 @@ crate-type = ["cdylib"]
 name = "_native"
 
 [dependencies]
+pyroscope-memalloc = { path = "crates/memalloc" }
 pyroscope-pprof = { path = "crates/pprof" }
 pyroscope-python-resolve = { path = "crates/python-resolve" }
 anyhow = "1"
@@ -57,5 +59,4 @@ pyo3.workspace = true
 debug = 1
 
 [build-dependencies]
-cmake = "0.1"
 pyo3-build-config.workspace = true

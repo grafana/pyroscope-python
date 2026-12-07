@@ -1,6 +1,5 @@
-use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
 use crate::utils::TimeRange;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 #[derive(Clone)]
@@ -11,53 +10,39 @@ pub struct Config {
     pub heap_sample_size: u64,
 }
 
-pub fn start(py: Python<'_>, config: &Config) -> PyResult<()> {
+pub fn start(_py: Python<'_>, config: &Config) -> PyResult<()> {
     if !config.enabled {
         return Ok(());
     }
-
+    // SAFETY: the Python token proves the GIL is held.
     unsafe {
-        if let Some(err) = PyErr::take(py) {
-            return Err(err);
-        }
-
-        let status = implementation::memalloc_start(
+        pyroscope_memalloc::start(
             config.max_nframe,
             config.heap_sample_size,
             config.enable_mem_domain,
-        );
-        let err = PyErr::take(py);
-        match (status, err) {
-            (0, None) => Ok(()),
-            (0, Some(err)) => {
-                implementation::memalloc_stop();
-                implementation::clear_samples();
-                Err(err)
-            }
-            (_, Some(err)) => Err(err),
-            (_, None) => Err(PyRuntimeError::new_err(
-                "memory profiler failed to start without setting a Python exception",
-            )),
-        }
+            &implementation::SINK,
+        )
     }
+    .map_err(|err| {
+        if err.is_value_error() {
+            PyValueError::new_err(err.to_string())
+        } else {
+            PyRuntimeError::new_err(err.to_string())
+        }
+    })
 }
 
 pub fn stop(_py: Python<'_>) {
-    unsafe {
-        implementation::memalloc_stop();
-    }
+    // SAFETY: the Python token proves the GIL is held.
+    unsafe { pyroscope_memalloc::stop() };
     implementation::clear_samples();
 }
 
+/// Runs from `os.register_at_fork(after_in_child=...)`, with the GIL held.
 pub fn postfork_child() {
-    unsafe {
-        implementation::memalloc_heap_postfork_child();
-    }
+    // SAFETY: Python runs after_in_child hooks with the GIL held.
+    unsafe { pyroscope_memalloc::postfork_child() };
     implementation::postfork_child();
-}
-
-pub fn push_sample(frames: &[FFIFrame], values: &FFISampleValues) {
-    implementation::push_sample(frames, values);
 }
 
 pub fn dump_pprof(heap_sample_size: u64, time_range: &TimeRange) -> Option<Vec<u8>> {
@@ -65,7 +50,7 @@ pub fn dump_pprof(heap_sample_size: u64, time_range: &TimeRange) -> Option<Vec<u
 }
 
 mod implementation {
-    use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
+    use crate::encode::pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
     use crate::encode::pprof::{MemoryProfile, PProfBuilder};
     use crate::forksafety::LeakableMutex;
     use crate::utils::TimeRange;
@@ -75,21 +60,25 @@ mod implementation {
 
     static PROFILE_BUILDER: LeakableMutex<PProfBuilder<MemoryProfile>> = LeakableMutex::new();
 
-    unsafe extern "C" {
-        pub fn memalloc_start(
-            max_nframe: u16,
-            heap_sample_size: u64,
-            enable_mem_domain: bool,
-        ) -> i32;
-        pub fn memalloc_stop();
-        // flush heap inuse samples
-        pub fn memalloc_heap_py();
-        pub fn memalloc_heap_postfork_child();
-    }
+    /// Receives the profiler's samples inside the allocator hooks, with the GIL held. Both
+    /// locks it takes are only held briefly and never across Python code; the global
+    /// allocator is the system one, not CPython's.
+    pub(super) struct Sink;
 
-    pub fn push_sample(frames: &[FFIFrame], values: &FFISampleValues) {
-        if let Ok(mut pb) = PROFILE_BUILDER.mutex().lock() {
-            pb.add_ffi_sample(frames, values);
+    pub(super) static SINK: Sink = Sink;
+
+    impl pyroscope_memalloc::Sink for Sink {
+        fn intern(&self, s: &str) -> FFIInternedString {
+            crate::encode::interner::intern(s)
+        }
+
+        fn push(&self, frames: &[FFIFrame], values: &FFISampleValues) {
+            if frames.is_empty() {
+                return;
+            }
+            if let Ok(mut pb) = PROFILE_BUILDER.mutex().lock() {
+                pb.add_ffi_sample(frames, values);
+            }
         }
     }
 
@@ -109,8 +98,7 @@ mod implementation {
     /// handler also goes through `stop()`) would leak into the next session's
     /// first profile.
     ///
-    /// Interned strings are deliberately *not* dropped here: this is also
-    /// reached from `start()`'s rollback, and the table in
+    /// Interned strings are deliberately *not* dropped here: the table in
     /// `crate::encode::interner` is cleared by `ffikit::stop_profilers`.
     pub fn clear_samples() {
         let mut pb = PROFILE_BUILDER
@@ -124,9 +112,8 @@ mod implementation {
         // try_attach skips the flush while finalizing on 3.13+ only; on
         // older Pythons the atexit hook is the actual protection.
         let profile = Python::try_attach(|_| {
-            unsafe {
-                memalloc_heap_py();
-            }
+            // SAFETY: attached, so the GIL is held.
+            unsafe { pyroscope_memalloc::export_heap() };
             let st = crate::encode::interner::string_table().lock();
             let pb = PROFILE_BUILDER.mutex().lock();
             match (st, pb) {

@@ -13,6 +13,7 @@
 #error "only Python 3.11 to 3.15 are supported"
 #endif
 
+#include <internal/pycore_runtime.h>
 #if PY_VERSION_HEX >= 0x030e0000
 #include <internal/pycore_interpframe_structs.h>
 #include <internal/pycore_stackref.h>
@@ -60,6 +61,8 @@ static void write_layouts(void) {
     print_usize("THREAD_FRAME", offsetof(PyThreadState, current_frame));
 #endif
     print_usize("THREAD_ID", offsetof(PyThreadState, thread_id));
+    // The memory profiler's hooks compare the newest interpreter with the main one.
+    print_usize("RUNTIME_INTERPRETERS_HEAD", offsetof(_PyRuntimeState, interpreters.head));
 #if PY_VERSION_HEX < 0x030d0000
     print_usize("EXECUTABLE", offsetof(_PyInterpreterFrame, f_code));
 #else
@@ -74,9 +77,11 @@ static void write_layouts(void) {
 #else
     print_usize("INSTR", offsetof(_PyInterpreterFrame, instr_ptr));
 #endif
+    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
+    fprintf(out, "pub const FRAME_OWNED_BY_THREAD: u8 = %d;\n", FRAME_OWNED_BY_THREAD);
+    fprintf(out, "pub const FRAME_OWNED_BY_GENERATOR: u8 = %d;\n", FRAME_OWNED_BY_GENERATOR);
     // 3.11 has no frames owned by the C stack: its entry frames are Python frames.
 #if PY_VERSION_HEX >= 0x030c0000
-    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
 #if PY_VERSION_HEX < 0x030f0000
     fprintf(out, "pub const FRAME_OWNED_BY_CSTACK: u8 = %d;\n", FRAME_OWNED_BY_CSTACK);
 #endif
@@ -85,10 +90,15 @@ static void write_layouts(void) {
 #endif
 #endif
     print_usize("CO_FILENAME", offsetof(PyCodeObject, co_filename));
+    print_usize("CO_NAME", offsetof(PyCodeObject, co_name));
     print_usize("CO_QUALNAME", offsetof(PyCodeObject, co_qualname));
     print_usize("CO_FIRSTLINENO", offsetof(PyCodeObject, co_firstlineno));
     print_usize("CO_LINETABLE", offsetof(PyCodeObject, co_linetable));
     print_usize("CO_CODE_ADAPTIVE", offsetof(PyCodeObject, co_code_adaptive));
+#if PY_VERSION_HEX < 0x030c0000
+    // _PyFrame_IsIncomplete on 3.11 compares prev_instr with the first traceable instruction.
+    print_usize("CO_FIRSTTRACEABLE", offsetof(PyCodeObject, _co_firsttraceable));
+#endif
     print_usize("UNICODE_LENGTH", offsetof(PyASCIIObject, length));
     print_usize("UNICODE_STATE", offsetof(PyASCIIObject, state));
     print_usize("ASCII_SIZE", sizeof(PyASCIIObject));

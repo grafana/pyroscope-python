@@ -1,0 +1,24 @@
+[package]
+name = "pyroscope-memalloc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+publish = false
+license = "Apache-2.0"
+
+[features]
+# Abort on a reentrant allocator hook instead of skipping the nested sample, for tests.
+# Upstream's MEMALLOC_ASSERT_ON_REENTRY.
+assert-on-reentry = []
+
+[dependencies]
+hashbrown = "0.17.1"
+pyo3-ffi.workspace = true
+pyroscope-pprof = { path = "../pprof" }
+pyroscope-python-offsets = { path = "../python-offsets" }
+
+[dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+
+[build-dependencies]
+pyo3-build-config.workspace = true

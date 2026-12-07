@@ -31,3 +31,11 @@
 - Successful recovery initialization before unwinding and unblocked `SIGSEGV`/`SIGBUS` throughout the walk are caller preconditions, including when sampling interrupts another signal handler. Do not add runtime initialization or signal-mask checks to the unwinder. Blocked recovery signals do not skip samples; a failed read can crash the process.
 - Keep this contract documented in `README.md` and the `python-unwind` crate docs when changing recovery behavior.
 - Deferred name and line resolution also uses kindasafe. Recovery signals must remain unblocked on the resolver thread, and source ranges must not overlap unrelated live Rust exclusive borrows, including after allocation reuse. Treat copied bytes as untrusted; fault recovery does not guarantee object identity or a coherent snapshot.
+
+## Memory profiler
+
+- `rust/crates/memalloc` is a Rust port of dd-trace-py's memalloc (`_memalloc*.cpp`). Keep it close to upstream: same module split, sampling math, weights, caps and hook behavior. Port upstream fixes rather than redesigning.
+- The allocator hooks run with the GIL held inside `PyObject_*`/`PyMem_*`. Nothing they call may allocate through CPython's allocators, touch refcounts, or run Python code. The `Sink` must not either.
+- The hooks are process-wide, and from CPython 3.12 subinterpreters with their own GIL run them concurrently. Only threads of the main interpreter may touch the heap tracker; keep the interpreter check in the hooks.
+- The hooks read the calling thread's own frame chain with direct loads under the GIL, at the `python-offsets` layouts. They are not kindasafe reads and need no recovery handlers.
+- Sampling draws are a bit-exact port of libstdc++'s `minstd_rand` and `exponential_distribution`. Keep `rng.rs`'s reference test passing.
