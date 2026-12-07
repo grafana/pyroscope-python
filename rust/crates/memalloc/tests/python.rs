@@ -316,15 +316,8 @@ fn getsizeof(py: Python<'_>, object: &Bound<'_, PyAny>) -> usize {
 
 struct Started;
 
-/// Installs kindasafe's recovery handlers, a precondition of `start`.
-fn recovery() {
-    // SAFETY: the tests install no other SIGSEGV/SIGBUS handlers; initialization is cached.
-    unsafe { kindasafe_init::init() }.expect("kindasafe recovery");
-}
-
 impl Started {
     fn new(_py: Python<'_>, max_nframe: u16, heap_sample_size: u64, mem_domain: bool) -> Self {
-        recovery();
         take_samples();
         // SAFETY: the GIL is held.
         unsafe { pyroscope_memalloc::start(max_nframe, heap_sample_size, mem_domain, &SINK) }
@@ -354,7 +347,6 @@ fn gc_collect(py: Python<'_>) {
 #[test]
 fn start_validates_arguments_and_rejects_a_second_start() {
     let _serial = serial();
-    recovery();
     Python::attach(|_py| {
         // SAFETY: the GIL is held.
         unsafe {

@@ -93,7 +93,7 @@ pub struct SignalHandlerSession {
     // Dropped after the timer, see the `Drop` impl.
     _handler: SignalHandler,
     buf: Vec<Frame>,
-    resolver: resolve::Resolver<resolve::PYO3Types>,
+    resolver: resolve::Resolver<resolve::PYO3Types, resolve::Kindasafe>,
 }
 
 impl SignalHandlerSession {

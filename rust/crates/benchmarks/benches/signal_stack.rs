@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
 
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
-use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
+use pyroscope_python_resolve::{Kindasafe, Lines, PYO3Types, Resolver};
 
 #[path = "support/profiling.rs"]
 mod profiling;
@@ -40,7 +40,7 @@ impl Benchmarks {
         }
         python_stack.reverse();
 
-        let mut resolver = Resolver::<PYO3Types>::new(Lines::LastInstruction);
+        let mut resolver = Resolver::<PYO3Types, Kindasafe>::new(Lines::LastInstruction);
         let mut strings = StringTable::new();
         let mut buffer = [Frame::default(); MAX_FRAMES];
         let captured = unwind::unwind(&mut buffer).expect("preflight unwind failed");

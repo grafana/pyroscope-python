@@ -6,7 +6,7 @@ use crate::sample::Sample;
 use pyroscope_pprof::StringTable;
 use pyroscope_pprof::ffi::FFIFrame;
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
-use pyroscope_python_unwind::{Error, Frame, MAX_FRAMES, unwind_thread_state};
+use pyroscope_python_unwind::{Direct, Error, Frame, MAX_FRAMES, unwind_thread_state};
 
 /// The maximum number of frames collected for a traceback, limited by the backend's maximum
 /// accepted frame count. The walker visits at most [`MAX_FRAMES`] frames, so a smaller
@@ -24,7 +24,7 @@ pub const TRUNCATED_MARKER: &str = "<truncated>";
 /// session, outside the hooks' hot path.
 pub(crate) struct StackReader {
     frames: Vec<Frame>,
-    resolver: Resolver<PYO3Types>,
+    resolver: Resolver<PYO3Types, Direct>,
 }
 
 impl StackReader {
@@ -45,7 +45,8 @@ impl Traceback {
     ///
     /// # Safety
     /// The GIL must be held, from inside the allocator hook or with the calling thread's frame
-    /// chain otherwise live, under the recovery preconditions of [`crate::start`].
+    /// chain otherwise live, on a thread of the main interpreter: the stack is read with plain
+    /// loads.
     pub(crate) unsafe fn new(
         size: usize,
         weighted_size: usize,
@@ -129,7 +130,9 @@ unsafe fn push_stacktrace(
     // SAFETY: reads the calling thread's thread-state pointer.
     let tstate = unsafe { pyo3_ffi::compat::PyThreadState_GetUnchecked() } as usize;
     let StackReader { frames, resolver } = reader;
-    let stack = unwind_thread_state(tstate, frames);
+    // SAFETY: the caller's contract. The calling thread's chain is live and only this thread,
+    // holding the GIL, changes it; its frames keep their code objects alive.
+    let stack = unsafe { unwind_thread_state::<Direct>(tstate, frames) };
     sink.with_strings(&mut |strings| {
         let stack = match stack {
             Ok(stack) => stack,
@@ -140,7 +143,9 @@ unsafe fn push_stacktrace(
         };
         let kept = &stack[..stack.len().min(usize::from(max_nframe))];
         // Count 0: the signal sampler's metrics describe its own samples.
-        match resolver.resolve_stack(kept, 0, strings) {
+        // SAFETY: as for the walk; the code objects keep their names and line tables alive,
+        // and nothing runs Python code or frees objects while the hook resolves them.
+        match unsafe { resolver.resolve_stack(kept, 0, strings) } {
             Ok(resolved) => {
                 for frame in resolved {
                     // -1 means no source line; profiles carry 0 there, like the CPU profile's.

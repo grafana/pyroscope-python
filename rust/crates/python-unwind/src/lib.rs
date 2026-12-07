@@ -13,8 +13,9 @@
 //! Each record contains the interrupted thread's frames, innermost first, and its sampling-period count.
 //!
 //! The memory profiler's allocator hooks walk their own thread's chain with
-//! [`unwind_thread_state`], under the same recovery preconditions, without counting in
-//! [`METRICS`].
+//! [`unwind_thread_state`] and the [`Direct`] reader, without counting in [`METRICS`]. The
+//! [`memory`] module describes the two readers; the rest of this documentation is about the
+//! signal handler, which reads through [`Kindasafe`].
 //!
 //! Supports CPython 3.11 to 3.15, default (GIL) build, 64-bit targets. The offsets come from the
 //! checked-in layouts verified against the target CPython headers by `pyroscope-python-offsets`.
@@ -44,7 +45,10 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod memory;
 pub mod thread_state;
+
+pub use memory::{Direct, Kindasafe, Memory};
 
 use pyroscope_python_offsets as layout;
 use pyroscope_ringbuffer::{Consumer, RingBuffer};
@@ -208,22 +212,32 @@ pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
     unwind_thread(thread_state::current(), frames, 1)
 }
 
-/// Like [`unwind`], for a thread state the caller already has, without counting errors in
-/// [`METRICS`], which describe the signal handler's samples. For a normal thread that walks
-/// its own frame chain, such as the memory profiler's allocator hooks, under the same recovery
-/// preconditions as [`unwind`]. A `tstate` of 0 fails with [`Error::NoThreadState`].
-pub fn unwind_thread_state(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+/// Like [`unwind`], for a thread state the caller already has, read through `M`, without
+/// counting errors in [`METRICS`], which describe the signal handler's samples. For a normal
+/// thread that walks its own frame chain, such as the memory profiler's allocator hooks with
+/// [`Direct`]. A `tstate` of 0 fails with [`Error::NoThreadState`].
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the chain of `tstate` and the code objects it references.
+pub unsafe fn unwind_thread_state<M: Memory>(
+    tstate: usize,
+    frames: &mut [Frame],
+) -> Result<&[Frame], Error> {
     if tstate == 0 {
         return Err(Error::NoThreadState);
     }
-    walk(tstate, frames)
+    // SAFETY: the caller's contract.
+    unsafe { walk::<M>(tstate, frames) }
 }
 
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {
     let result = if tstate == 0 {
         Err(Error::NoThreadState)
     } else {
-        walk(tstate, frames)
+        // SAFETY: the interrupted thread's chain, under the recovery preconditions documented at
+        // crate level.
+        unsafe { walk::<Kindasafe>(tstate, frames) }
     };
     result.inspect_err(|error| {
         let counter = match error {
@@ -238,17 +252,27 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
     })
 }
 
+/// # Safety
+///
+/// `M`'s preconditions hold for the thread state's fields.
 #[inline(always)]
-fn current_frame(tstate: usize) -> Result<usize, Error> {
-    let frame = read_usize(tstate, layout::THREAD_FRAME)?;
+unsafe fn current_frame<M: Memory>(tstate: usize) -> Result<usize, Error> {
+    // SAFETY: the caller's contract.
+    let frame = unsafe { read_usize::<M>(tstate, layout::THREAD_FRAME) }?;
     #[cfg(not(Py_3_13))]
-    let frame = read_usize(frame, layout::CFRAME_FRAME)?;
+    // SAFETY: the caller's contract; the thread state's cframe.
+    let frame = unsafe { read_usize::<M>(frame, layout::CFRAME_FRAME) }?;
     Ok(frame)
 }
 
-fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+/// # Safety
+///
+/// `M`'s preconditions hold for the chain of `tstate` and the code objects it references.
+#[inline(always)]
+unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
-    let mut frame = current_frame(tstate)?;
+    // SAFETY (all reads below): the caller's contract.
+    let mut frame = unsafe { current_frame::<M>(tstate) }?;
     let mut visited = 0;
     let mut pushed = 0;
     while frame != 0 {
@@ -256,10 +280,10 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
             return Err(Error::Truncated);
         }
         visited += 1;
-        let previous = read_usize(frame, layout::PREVIOUS)?;
+        let previous = unsafe { read_usize::<M>(frame, layout::PREVIOUS) }?;
         #[cfg(Py_3_12)]
         {
-            let owner = read_u8(frame, layout::OWNER)?;
+            let owner = unsafe { read_u8::<M>(frame, layout::OWNER) }?;
             if owner > MAX_OWNER {
                 return Err(Error::InvalidFrameOwner);
             }
@@ -268,10 +292,10 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
                 continue;
             }
         }
-        let executable = read_usize(frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
-        let instr = read_usize(frame, layout::INSTR)?;
+        let executable = unsafe { read_usize::<M>(frame, layout::EXECUTABLE) }? & EXECUTABLE_MASK;
+        let instr = unsafe { read_usize::<M>(frame, layout::INSTR) }?;
 
-        if executable == 0 || read_usize(executable, OB_TYPE)? != code_type {
+        if executable == 0 || unsafe { read_usize::<M>(executable, OB_TYPE) }? != code_type {
             return Err(Error::InvalidCodeType);
         }
         *frames.get_mut(pushed).ok_or(Error::Truncated)? = Frame {
@@ -289,27 +313,27 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
     Ok(&frames[..pushed])
 }
 
+/// # Safety
+///
+/// `M`'s preconditions hold for the byte at `base + offset`.
 #[cfg(Py_3_12)]
 #[inline(always)]
-fn read_u8(base: usize, offset: usize) -> Result<u8, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: current-thread frame fields are read under the ownership and recovery
-    // preconditions documented at crate level, without forming a source reference.
-    unsafe { kindasafe::u8(addr as u64) }.map_err(|_| Error::Read)
+unsafe fn read_u8<M: Memory>(base: usize, offset: usize) -> Result<u8, Error> {
+    // SAFETY: the caller's contract. No Rust reference to source memory is created.
+    unsafe { M::u8(base.wrapping_add(offset)) }.map_err(|_| Error::Read)
 }
 
+/// Reads a pointer-sized field: of the walked thread's frame chain or code objects, under the
+/// runtime ownership assumptions documented at crate level, or a word of the interrupted
+/// thread's TCB, DTV and TLS blocks.
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the word at `base + offset`.
 #[inline(always)]
-fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: these are pointer-sized fields of the interrupted thread's retained frame
-    // chain/code objects, under the runtime ownership assumptions documented at crate level,
-    // or words of its TCB, DTV and TLS blocks, which belong to the interrupted thread.
-    // No Rust reference to source memory is created. Recovery initialization, preserved
-    // handlers, and unblocked recovery signals are caller preconditions documented at
-    // crate level.
-    unsafe { kindasafe::u64(addr as u64) }
-        .map(|word| word as usize)
-        .map_err(|_| Error::Read)
+pub(crate) unsafe fn read_usize<M: Memory>(base: usize, offset: usize) -> Result<usize, Error> {
+    // SAFETY: the caller's contract. No Rust reference to source memory is created.
+    unsafe { M::usize(base.wrapping_add(offset)) }.map_err(|_| Error::Read)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -444,17 +468,29 @@ mod tests {
     #[test]
     fn address_overflows_are_recovered_as_read_errors() {
         init();
-        for offset in [0, 1] {
-            assert_eq!(read_usize(usize::MAX, offset), Err(Error::Read));
+        // SAFETY: recovery is initialized; the values are live locals.
+        unsafe {
+            for offset in [0, 1] {
+                assert_eq!(
+                    read_usize::<Kindasafe>(usize::MAX, offset),
+                    Err(Error::Read)
+                );
+                #[cfg(Py_3_12)]
+                assert_eq!(read_u8::<Kindasafe>(usize::MAX, offset), Err(Error::Read));
+            }
+            let value = 0x8123_4567_89ab_cdefusize;
+            assert_eq!(
+                read_usize::<Kindasafe>(&raw const value as usize, 0),
+                Ok(value)
+            );
             #[cfg(Py_3_12)]
-            assert_eq!(read_u8(usize::MAX, offset), Err(Error::Read));
-        }
-        let value = 0x8123_4567_89ab_cdefusize;
-        assert_eq!(read_usize(&raw const value as usize, 0), Ok(value));
-        #[cfg(Py_3_12)]
-        {
-            let value = 0xffu8;
-            assert_eq!(read_u8(&raw const value as usize, 0), Ok(value));
+            {
+                let value = 0xffu8;
+                assert_eq!(
+                    read_u8::<Kindasafe>(&raw const value as usize, 0),
+                    Ok(value)
+                );
+            }
         }
     }
 
@@ -710,6 +746,28 @@ mod tests {
                     instr: 0,
                 }
         }));
+
+        // The direct reader walks the same chain, and unwind_thread_state counts nothing.
+        let mut direct = [Frame::default(); 256];
+        // SAFETY: the synthetic chain is live and not written while walked.
+        unsafe {
+            assert_eq!(
+                unwind_thread_state::<Direct>(tstate, &mut direct),
+                Ok(stack)
+            );
+            assert_eq!(
+                unwind_thread_state::<Direct>(tstate, &mut []),
+                Err(Error::Truncated)
+            );
+            assert_eq!(
+                unwind_thread_state::<Direct>(0, &mut direct),
+                Err(Error::NoThreadState)
+            );
+        }
+        assert_eq!(
+            METRICS.truncated.load(Ordering::Relaxed),
+            truncated_before + 2
+        );
 
         set(&mut frames[MAX_FRAMES - 1], layout::PREVIOUS, extra_frame);
         assert_eq!(unwind_thread(tstate, &mut output, 1), Err(Error::Truncated));

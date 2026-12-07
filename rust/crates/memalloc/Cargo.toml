@@ -19,7 +19,6 @@ pyroscope-python-resolve = { path = "../python-resolve" }
 pyroscope-python-unwind = { path = "../python-unwind" }
 
 [dev-dependencies]
-kindasafe_init.workspace = true
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 
 [build-dependencies]

@@ -1,6 +1,6 @@
 use pyo3::{exceptions::PyAssertionError, prelude::*, types::PyModule, wrap_pyfunction};
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
-use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
+use pyroscope_python_resolve::{Kindasafe, Lines, PYO3Types, Resolver};
 use pyroscope_python_thread_state as thread_state;
 use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
 use std::{
@@ -23,7 +23,7 @@ fn assert_stack(expected: Vec<ExpectedFrame>, count: usize) -> PyResult<usize> {
         .map_err(|error| PyAssertionError::new_err(format!("unwind failed: {error:?}")))?;
     for mode in [Lines::LastInstruction, Lines::First, Lines::NoLine] {
         let mut strings = StringTable::new();
-        let mut resolver = Resolver::<PYO3Types>::new(mode);
+        let mut resolver = Resolver::<PYO3Types, Kindasafe>::new(mode);
         let resolved = resolver
             .resolve_stack(raw, count, &mut strings)
             .map_err(|error| {

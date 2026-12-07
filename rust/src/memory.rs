@@ -14,17 +14,7 @@ pub fn start(_py: Python<'_>, config: &Config) -> PyResult<()> {
     if !config.enabled {
         return Ok(());
     }
-    // The hooks walk and resolve stacks through kindasafe, like the signal sampler.
-    // SAFETY: kindasafe serializes and caches initialization, including failures. SDK users
-    // must coordinate other SIGSEGV/SIGBUS users during installation, preserve the installed
-    // handlers across profiler restarts, and keep chained callbacks compatible and loaded, as
-    // documented in README.md and the unwinder.
-    unsafe { kindasafe_init::init() }.map_err(|error| {
-        PyRuntimeError::new_err(format!(
-            "failed to install memory fault handlers: {error:?}"
-        ))
-    })?;
-    // SAFETY: the Python token proves the GIL is held, and recovery was installed above.
+    // SAFETY: the Python token proves the GIL is held.
     unsafe {
         pyroscope_memalloc::start(
             config.max_nframe,

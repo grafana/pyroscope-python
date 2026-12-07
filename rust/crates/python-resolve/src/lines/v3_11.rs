@@ -2,9 +2,13 @@
 //! https://github.com/python/cpython/blob/v3.14.0/Objects/locations.md
 //! https://github.com/python/cpython/blob/v3.14.0/Objects/codeobject.c
 
-use super::{Error, Table};
+use super::{Error, Memory, Table};
 
-pub(super) fn line_number(mut table: Table, first: i32, offset: i32) -> Result<i32, Error> {
+pub(super) fn line_number<M: Memory>(
+    mut table: Table<M>,
+    first: i32,
+    offset: i32,
+) -> Result<i32, Error> {
     let mut line = first;
     let mut end = 0i32;
     while table.remaining != 0 {
@@ -54,7 +58,7 @@ pub(super) fn line_number(mut table: Table, first: i32, offset: i32) -> Result<i
 }
 
 #[inline(always)]
-fn payload(table: &mut Table) -> Result<u8, Error> {
+fn payload<M: Memory>(table: &mut Table<M>) -> Result<u8, Error> {
     let byte = table.next()?;
     if byte & 0x80 != 0 {
         return Err(Error::LineTable);
@@ -63,7 +67,7 @@ fn payload(table: &mut Table) -> Result<u8, Error> {
 }
 
 #[inline(always)]
-fn varint(table: &mut Table) -> Result<u32, Error> {
+fn varint<M: Memory>(table: &mut Table<M>) -> Result<u32, Error> {
     let mut value = 0u32;
     for shift in (0..32).step_by(6) {
         let byte = payload(table)?;
@@ -82,11 +86,12 @@ fn varint(table: &mut Table) -> Result<u32, Error> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::Kindasafe;
 
     fn decode(table: &[u8], first: i32, offset: i32) -> Result<i32, Error> {
         super::super::super::tests::recovery();
         line_number(
-            Table::new(table.as_ptr() as usize, table.len())?,
+            Table::<Kindasafe>::new(table.as_ptr() as usize, table.len())?,
             first,
             offset,
         )

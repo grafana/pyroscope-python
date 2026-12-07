@@ -19,13 +19,14 @@ as a local path dependency; its version is pinned by the parent repository.
 
 ## Fault recovery handlers
 
-The Signal profiler and the memory profiler read Python stacks through
-kindasafe, which installs `SIGSEGV`/`SIGBUS` handlers to
-recover from failed memory reads. Install any other handlers for these signals
-before the profiler starts, keep previously installed handlers loaded and
-chainable, and do not replace kindasafe's handlers afterwards, including across
-profiler restarts. Keep both signals unblocked on threads that run Python code
-while profiling. Otherwise a failed read can crash the process.
+The Signal profiler reads Python stacks through kindasafe, which installs
+`SIGSEGV`/`SIGBUS` handlers to recover from failed memory reads. Install any
+other handlers for these signals before the profiler starts, keep previously
+installed handlers loaded and chainable, and do not replace kindasafe's handlers
+afterwards, including across profiler restarts. Keep both signals unblocked on
+threads that run Python code while profiling. Otherwise a failed read can crash
+the process. The memory profiler reads the allocating thread's own stack with
+plain loads and installs no handlers.
 
 ## License
 

@@ -51,7 +51,15 @@
 //! at, and glibc 2.35 advances a thread only as far as the module it accesses, so threads that
 //! use nothing newer than libpython would be rejected for good.
 
-use crate::{Error, read_usize};
+use crate::{Error, Kindasafe};
+
+/// Reads a word of the calling thread's TCB, DTV, TLS blocks or thread state.
+#[inline(always)]
+fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
+    // SAFETY: under the recovery preconditions documented at crate level. No Rust reference
+    // to source memory is created.
+    unsafe { crate::read_usize::<Kindasafe>(base, offset) }
+}
 use core::arch::asm;
 use core::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 

@@ -10,10 +10,12 @@
 //! | `rng`         | the sampling-interval draws                      |
 //!
 //! The stack of a sampled allocation comes from the signal sampler's walker
-//! (`pyroscope_python_unwind`) and resolver (`pyroscope_python_resolve`), which read through
-//! kindasafe. Their rules apply: an invalid frame owner or code object, a chain longer than
-//! the walker visits, or a failed resolution replaces the whole stack with one marker frame,
-//! and names are decoded from any Unicode representation.
+//! (`pyroscope_python_unwind`) and resolver (`pyroscope_python_resolve`), with their
+//! [`Direct`](pyroscope_python_unwind::Direct) reader: the hook reads its own thread's live
+//! frame chain with the GIL held, so plain loads suffice and no fault recovery is needed.
+//! Their rules apply: an invalid frame owner or code object, a chain longer than the walker
+//! visits, or a failed resolution replaces the whole stack with one marker frame, and names
+//! are decoded from any Unicode representation.
 //!
 //! [`start`] wraps the `PYMEM_DOMAIN_OBJ` allocator, and from CPython 3.12 optionally
 //! `PYMEM_DOMAIN_MEM`. Allocations are sampled by bytes allocated with a Poisson process of
@@ -382,10 +384,7 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
 /// `enable_mem_domain` also hooks `PYMEM_DOMAIN_MEM` on CPython 3.12+ and is ignored before.
 ///
 /// # Safety
-/// The GIL must be held. kindasafe recovery must have been initialized successfully, and its
-/// `SIGSEGV`/`SIGBUS` handlers must stay installed and those signals unblocked on every thread
-/// that allocates while the profiler runs: a sampled allocation walks and resolves its stack
-/// through kindasafe, and a failed read can crash the process if these do not hold.
+/// The GIL must be held.
 pub unsafe fn start(
     max_nframe: u16,
     heap_sample_size: u64,
