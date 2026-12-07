@@ -1,7 +1,11 @@
-//! Lock-free ring buffer that can be written from a signal handler and read from a normal thread.
+//! Lock-free ring buffer of `u64` words that can be written from a signal handler and read from a
+//! normal thread.
 //!
-//! Each slice passed to [`Producer::push_slice`] is one record, and each [`Consumer::pop_slice`]
-//! returns one record.
+//! Each [`Producer::push_with`] or [`Producer::push_slice`] publishes one record, and each
+//! [`Consumer::pop_slice`] returns one record. A record is a header word, holding its length and
+//! 32 bits of metadata, followed by its values, one word each. Words carry no type tag: a header
+//! is found from the length in the previous one. A producer writes a record that does not wrap
+//! around in one pass over contiguous words.
 //! Both sides take a try-lock, so a nested or concurrent signal handler fails to get a
 //! [`Producer`] instead of corrupting the buffer.
 
@@ -9,25 +13,21 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Holds `N` slots. A record takes one slot for its length and metadata plus one slot per value.
-/// `M` is optional per-record metadata, published atomically with the values.
-pub struct RingBuffer<T: Copy, const N: usize, M: Copy = ()> {
-    slots: [UnsafeCell<MaybeUninit<Slot<T, M>>>; N],
+type Slot = UnsafeCell<MaybeUninit<u64>>;
+
+/// Holds a power-of-two number of words, set by [`RingBuffer::new`]. A record takes one word for
+/// its length and metadata plus one word per value.
+pub struct RingBuffer {
+    slots: Box<[Slot]>,
     head: AtomicUsize,
     tail: AtomicUsize,
     producer_locked: AtomicBool,
     consumer_locked: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-enum Slot<T: Copy, M: Copy> {
-    Len { len: usize, metadata: M },
-    Value(T),
-}
-
 // SAFETY: a slot is accessed by the producer only while it is free and by the consumer only
 // while it is published; head and tail hand slots over with release/acquire ordering.
-unsafe impl<T: Copy + Send, const N: usize, M: Copy + Send> Sync for RingBuffer<T, N, M> {}
+unsafe impl Sync for RingBuffer {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full;
@@ -41,21 +41,46 @@ pub enum PopError {
     },
 }
 
-impl<T: Copy, const N: usize, M: Copy> RingBuffer<T, N, M> {
-    #[allow(clippy::new_without_default)]
-    pub const fn new() -> Self {
-        const { assert!(N.is_power_of_two()) };
-        RingBuffer {
-            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityError {
+    /// The capacity is not a power of two.
+    NotPowerOfTwo,
+    /// The words could not be allocated.
+    Alloc,
+}
+
+/// The low half of a header is the record's length, the high half its metadata.
+fn header(len: u32, metadata: u32) -> u64 {
+    (u64::from(metadata) << 32) | u64::from(len)
+}
+
+impl RingBuffer {
+    /// Allocates `capacity` words. The words are not initialized: only published records are read.
+    pub fn new(capacity: usize) -> Result<Self, CapacityError> {
+        if !capacity.is_power_of_two() {
+            return Err(CapacityError::NotPowerOfTwo);
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| CapacityError::Alloc)?;
+        slots.resize_with(capacity, || UnsafeCell::new(MaybeUninit::uninit()));
+        Ok(RingBuffer {
+            slots: slots.into_boxed_slice(),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             producer_locked: AtomicBool::new(false),
             consumer_locked: AtomicBool::new(false),
-        }
+        })
+    }
+
+    /// The number of words, headers included.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
     }
 
     /// Returns `None` if another producer is active, e.g. when called from a nested signal handler.
-    pub fn producer(&self) -> Option<Producer<'_, T, N, M>> {
+    pub fn producer(&self) -> Option<Producer<'_>> {
         if !try_lock(&self.producer_locked) {
             return None;
         }
@@ -66,7 +91,7 @@ impl<T: Copy, const N: usize, M: Copy> RingBuffer<T, N, M> {
         })
     }
 
-    pub fn consumer(&self) -> Option<Consumer<'_, T, N, M>> {
+    pub fn consumer(&self) -> Option<Consumer<'_>> {
         if !try_lock(&self.consumer_locked) {
             return None;
         }
@@ -77,8 +102,17 @@ impl<T: Copy, const N: usize, M: Copy> RingBuffer<T, N, M> {
         })
     }
 
-    fn slot(&self, index: usize) -> *mut MaybeUninit<Slot<T, M>> {
-        self.slots[index & (N - 1)].get()
+    fn slot(&self, index: usize) -> *mut MaybeUninit<u64> {
+        self.slots[index & (self.slots.len() - 1)].get()
+    }
+
+    /// The `len` slots from `index` on, split where they wrap around. `len` is at most the
+    /// capacity.
+    fn segments(&self, index: usize, len: usize) -> (&[Slot], &[Slot]) {
+        let start = index & (self.slots.len() - 1);
+        let (before, after) = self.slots.split_at(start);
+        let first = len.min(after.len());
+        (&after[..first], &before[..len - first])
     }
 }
 
@@ -88,59 +122,85 @@ fn try_lock(flag: &AtomicBool) -> bool {
 }
 
 /// Exclusive write access.
-pub struct Producer<'a, T: Copy, const N: usize, M: Copy = ()> {
-    rb: &'a RingBuffer<T, N, M>,
+pub struct Producer<'a> {
+    rb: &'a RingBuffer,
     head: usize,
     tail: usize,
 }
 
-impl<T: Copy, const N: usize, M: Copy> Producer<'_, T, N, M> {
+impl Producer<'_> {
     /// Publishes `values` as one record. On `Full`, nothing is written.
-    pub fn push_slice(&mut self, values: &[T], metadata: M) -> Result<(), Full> {
-        if !self.fits(values.len()) {
+    pub fn push_slice(&mut self, values: &[u64], metadata: u32) -> Result<(), Full> {
+        self.push_with(values.len(), metadata, |i| [values[i]])
+    }
+
+    /// Publishes one record of `chunks` chunks of `W` words, chunk `i` being `value(i)`, called
+    /// once for each `i` in order. On `Full`, `value` is not called and nothing is written.
+    pub fn push_with<const W: usize>(
+        &mut self,
+        chunks: usize,
+        metadata: u32,
+        mut value: impl FnMut(usize) -> [u64; W],
+    ) -> Result<(), Full> {
+        const { assert!(W > 0) };
+        let Some(len) = chunks.checked_mul(W) else {
+            return Err(Full);
+        };
+        let Ok(header_len) = u32::try_from(len) else {
+            return Err(Full);
+        };
+        if !self.fits(len) {
             self.tail = self.rb.tail.load(Ordering::Acquire);
-            if !self.fits(values.len()) {
+            if !self.fits(len) {
                 return Err(Full);
             }
         }
-        for (i, &value) in values.iter().enumerate() {
-            let index = self.head.wrapping_add(1).wrapping_add(i);
-            // SAFETY: the entire record fits in free slots and we hold the producer lock.
-            // The consumer cannot read these slots until the release store below.
-            unsafe { (*self.rb.slot(index)).write(Slot::Value(value)) };
+        let start = self.head.wrapping_add(1);
+        // The entire record fits in free slots and we hold the producer lock. The consumer
+        // cannot read these slots until the release store below.
+        let (first, second) = self.rb.segments(start, len);
+        if second.is_empty() {
+            // `first` holds exactly `chunks` chunks.
+            for (i, slots) in first.as_chunks::<W>().0.iter().enumerate() {
+                for (slot, word) in slots.iter().zip(value(i)) {
+                    // SAFETY: a free slot of this record, see above.
+                    unsafe { (*slot.get()).write(word) };
+                }
+            }
+        } else {
+            let words = (0..chunks).flat_map(value);
+            for (slot, word) in first.iter().chain(second).zip(words) {
+                // SAFETY: a free slot of this record, see above.
+                unsafe { (*slot.get()).write(word) };
+            }
         }
-        // SAFETY: the length slot is free too; publish only after all values are written.
-        unsafe {
-            (*self.rb.slot(self.head)).write(Slot::Len {
-                len: values.len(),
-                metadata,
-            })
-        };
-        self.head = self.head.wrapping_add(1).wrapping_add(values.len());
+        // SAFETY: the header slot is free too; publish only after all values are written.
+        unsafe { (*self.rb.slot(self.head)).write(header(header_len, metadata)) };
+        self.head = start.wrapping_add(len);
         self.rb.head.store(self.head, Ordering::Release);
         Ok(())
     }
 
     fn fits(&self, len: usize) -> bool {
-        N - self.head.wrapping_sub(self.tail) > len
+        self.rb.capacity() - self.head.wrapping_sub(self.tail) > len
     }
 }
 
-impl<T: Copy, const N: usize, M: Copy> Drop for Producer<'_, T, N, M> {
+impl Drop for Producer<'_> {
     fn drop(&mut self) {
         self.rb.producer_locked.store(false, Ordering::Release);
     }
 }
 
-pub struct Consumer<'a, T: Copy, const N: usize, M: Copy = ()> {
-    rb: &'a RingBuffer<T, N, M>,
+pub struct Consumer<'a> {
+    rb: &'a RingBuffer,
     head: usize,
     tail: usize,
 }
 
-impl<T: Copy, const N: usize, M: Copy> Consumer<'_, T, N, M> {
+impl Consumer<'_> {
     /// Copies the next record into `out` and returns its length and metadata.
-    pub fn pop_slice(&mut self, out: &mut [T]) -> Result<(usize, M), PopError> {
+    pub fn pop_slice(&mut self, out: &mut [u64]) -> Result<(usize, u32), PopError> {
         if self.tail == self.head {
             self.head = self.rb.head.load(Ordering::Acquire);
             if self.tail == self.head {
@@ -149,22 +209,22 @@ impl<T: Copy, const N: usize, M: Copy> Consumer<'_, T, N, M> {
         }
         // SAFETY: the record is published and the producer does not reuse its slots until tail
         // moves past them.
-        let Slot::Len { len, metadata } =
-            (unsafe { (*self.rb.slot(self.tail)).assume_init_read() })
-        else {
-            unreachable!("record does not start with a length");
-        };
+        let header = unsafe { (*self.rb.slot(self.tail)).assume_init_read() };
+        let len = header as u32 as usize;
+        let metadata = (header >> 32) as u32;
+        // Producers publish whole records, so a header never claims unpublished words.
+        assert!(
+            len < self.head.wrapping_sub(self.tail),
+            "record overruns the published words"
+        );
         if len > out.len() {
             return Err(PopError::TooSmall { needed: len });
         }
         let start = self.tail.wrapping_add(1);
-        for (i, out) in out[..len].iter_mut().enumerate() {
-            let Slot::Value(value) =
-                (unsafe { (*self.rb.slot(start.wrapping_add(i))).assume_init_read() })
-            else {
-                unreachable!("record value slot holds a length");
-            };
-            *out = value;
+        let (first, second) = self.rb.segments(start, len);
+        for (out, slot) in out.iter_mut().zip(first.iter().chain(second)) {
+            // SAFETY: the values of a published record are initialized, see above.
+            *out = unsafe { (*slot.get()).assume_init_read() };
         }
         self.tail = start.wrapping_add(len);
         self.rb.tail.store(self.tail, Ordering::Release);
@@ -172,7 +232,7 @@ impl<T: Copy, const N: usize, M: Copy> Consumer<'_, T, N, M> {
     }
 }
 
-impl<T: Copy, const N: usize, M: Copy> Drop for Consumer<'_, T, N, M> {
+impl Drop for Consumer<'_> {
     fn drop(&mut self) {
         self.rb.consumer_locked.store(false, Ordering::Release);
     }

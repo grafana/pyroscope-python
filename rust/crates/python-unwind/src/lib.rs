@@ -7,10 +7,13 @@
 //! using kindasafe under its recovery and source-borrow preconditions. An address alone does
 //! not establish lifetime or object identity; deferred reads can observe reused or changing memory.
 //!
-//! Initialize kindasafe recovery and `pyroscope_python_thread_state`, invoke [`handler`] from a
-//! `SIGPROF` callback, and drain with [`consumer`]. Everything the handler runs lives in this
-//! crate; `pyroscope_python_thread_state` holds only the init-time search.
-//! Each record contains the interrupted thread's frames, innermost first, and its sampling-period count.
+//! Initialize kindasafe recovery and `pyroscope_python_thread_state`, install a [`Recorder`],
+//! invoke [`handler`] from a `SIGPROF` callback, and drain with [`Recorder::consumer`].
+//! Everything the handler runs lives in this crate; `pyroscope_python_thread_state` holds only
+//! the init-time search.
+//! Each record contains the interrupted thread's frames, innermost first, and its sampling-period
+//! count. The recorder's [`FrameFormat`] says whether a frame keeps its instruction, which only
+//! the line of the last instruction needs, or its code object alone.
 //!
 //! Supports CPython 3.11 to 3.15, default (GIL) build, 64-bit targets. The offsets come from the
 //! checked-in layouts verified against the target CPython headers by `pyroscope-python-offsets`.
@@ -37,17 +40,21 @@
 //! In ASAN builds kindasafe does not recover faults: ASAN reports any invalid read and, with its
 //! default options, stops the process.
 
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
 pub mod thread_state;
 
+use alloc::boxed::Box;
+use core::ptr::{self, NonNull};
 use pyroscope_python_offsets as layout;
-use pyroscope_ringbuffer::{Consumer, RingBuffer};
+use pyroscope_ringbuffer::{self as ringbuffer, CapacityError, Full, RingBuffer};
 
 pub use layout::{OB_TYPE, PY_VERSION};
+pub use ringbuffer::PopError;
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 /// Maximum number of frames visited in one stack, including skipped frames.
 pub const MAX_FRAMES: usize = 256;
@@ -97,27 +104,216 @@ pub enum Error {
 pub struct Frame {
     /// Address of the `PyCodeObject`.
     pub code: usize,
-    /// `prev_instr` on 3.11 and 3.12, `instr_ptr` from 3.13.
+    /// `prev_instr` on 3.11 and 3.12, `instr_ptr` from 3.13. Recorded only in
+    /// [`FrameFormat::CodeAndInstruction`]; zero when read back in [`FrameFormat::Code`].
     pub instr: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleMetadata {
     /// Number of sampling periods represented by this delivery, including overruns.
+    /// A recorded count saturates at `u32::MAX`; one plus a POSIX timer overrun, an `int`, fits.
     pub count: usize,
 }
 
-const SLOTS: usize = 1 << 16;
-
-static RECORDS: RingBuffer<Frame, SLOTS, SampleMetadata> = RingBuffer::new();
-
-/// Reads the records the handler wrote. `None` if another consumer is active.
-pub fn consumer() -> Option<Consumer<'static, Frame, SLOTS, SampleMetadata>> {
-    RECORDS.consumer()
+/// What a [`Recorder`] keeps of each frame. A recorded stack takes one word for its depth and
+/// count plus [`FrameFormat::words`] per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFormat {
+    /// The code object alone: enough for names, file names and first lines.
+    Code,
+    /// The code object and the instruction, for the line of the last instruction.
+    CodeAndInstruction,
 }
 
-/// Unwinds the interrupted thread into the ring buffer. Requires successful recovery initialization
-/// and both recovery signals to remain unblocked, as documented by [`unwind`].
+impl FrameFormat {
+    /// Words recorded per frame.
+    pub const fn words(self) -> usize {
+        match self {
+            FrameFormat::Code => 1,
+            FrameFormat::CodeAndInstruction => 2,
+        }
+    }
+}
+
+/// Smallest [`Recorder`] capacity in words: one stack of [`MAX_FRAMES`] fits in either format.
+pub const MIN_CAPACITY: usize = (1 + MAX_FRAMES * 2).next_power_of_two();
+
+struct Records {
+    ring: RingBuffer,
+    format: FrameFormat,
+}
+
+/// The records of the installed [`Recorder`]. A handler takes them while it pushes and puts them
+/// back, so a nested or concurrent handler finds null and drops its stack.
+static RECORDS: AtomicPtr<Records> = AtomicPtr::new(ptr::null_mut());
+/// Set while a [`Recorder`] exists, and for good once one leaked its records.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Dropping a [`Recorder`] waits about this long for a handler to put the records back.
+const RECLAIM_ATTEMPTS: u32 = 1000;
+const RECLAIM_INTERVAL: libc::timespec = libc::timespec {
+    tv_sec: 0,
+    tv_nsec: 1_000_000,
+};
+
+/// Owns the buffer [`handler`] records into. At most one exists at a time.
+///
+/// Dropping it waits until no handler holds the buffer, then frees it. Remove the signal handler
+/// first, so that only handlers already running can still take the buffer; each holds it for one
+/// push. If one still holds it after about a second, the drop leaks the buffer instead, and no
+/// recorder can be installed afterwards.
+pub struct Recorder {
+    records: NonNull<Records>,
+    /// Scratch space for decoding one record.
+    words: Box<[u64]>,
+}
+
+// SAFETY: the recorder owns its records like a `Box`, and `Records` is `Send + Sync`.
+unsafe impl Send for Recorder {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderError {
+    /// Another recorder exists, or an earlier one leaked its buffer.
+    AlreadyInstalled,
+    /// The capacity is not a power of two of at least [`MIN_CAPACITY`] words.
+    Capacity,
+    /// The buffer could not be allocated.
+    Alloc,
+}
+
+impl Recorder {
+    /// Allocates `capacity` words and makes [`handler`] record into them in `format`.
+    pub fn install(capacity: usize, format: FrameFormat) -> Result<Recorder, RecorderError> {
+        if capacity < MIN_CAPACITY {
+            return Err(RecorderError::Capacity);
+        }
+        let ring = RingBuffer::new(capacity).map_err(|error| match error {
+            CapacityError::NotPowerOfTwo => RecorderError::Capacity,
+            CapacityError::Alloc => RecorderError::Alloc,
+        })?;
+        // Acquire: the previous recorder freed its records before it cleared the flag.
+        if INSTALLED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(RecorderError::AlreadyInstalled);
+        }
+        let records = NonNull::from(Box::leak(Box::new(Records { ring, format })));
+        // Release: a handler that takes the records sees them initialized.
+        RECORDS.store(records.as_ptr(), Ordering::Release);
+        Ok(Recorder {
+            records,
+            words: alloc::vec![0; MAX_FRAMES * 2].into_boxed_slice(),
+        })
+    }
+
+    pub fn format(&self) -> FrameFormat {
+        self.records().format
+    }
+
+    /// The number of words, headers included.
+    pub fn capacity(&self) -> usize {
+        self.records().ring.capacity()
+    }
+
+    /// Reads the recorded stacks.
+    pub fn consumer(&mut self) -> Consumer<'_> {
+        // SAFETY: the records live until the recorder is dropped.
+        let records = unsafe { self.records.as_ref() };
+        Consumer {
+            ring: records
+                .ring
+                .consumer()
+                .expect("the recorder is the only consumer"),
+            format: records.format,
+            words: &mut self.words,
+        }
+    }
+
+    fn records(&self) -> &Records {
+        // SAFETY: the records live until the recorder is dropped.
+        unsafe { self.records.as_ref() }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let records = self.records.as_ptr();
+        for _ in 0..RECLAIM_ATTEMPTS {
+            // Acquire: the pushes of the handler that put the records back happen before the free.
+            if RECORDS
+                .compare_exchange(
+                    records,
+                    ptr::null_mut(),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                // SAFETY: the records came from `Box::leak`; no handler holds them or can take
+                // them any more.
+                drop(unsafe { Box::from_raw(records) });
+                // Release: see `install`.
+                INSTALLED.store(false, Ordering::Release);
+                return;
+            }
+            // SAFETY: plain sleep; an interrupted one only shortens an attempt.
+            unsafe { libc::nanosleep(&RECLAIM_INTERVAL, ptr::null_mut()) };
+        }
+        // A handler still holds the records. Leak them, and keep INSTALLED set so that no other
+        // recorder is published before that handler puts these back.
+    }
+}
+
+/// Reads the stacks recorded by [`handler`].
+pub struct Consumer<'a> {
+    ring: ringbuffer::Consumer<'a>,
+    format: FrameFormat,
+    words: &'a mut [u64],
+}
+
+impl Consumer<'_> {
+    /// Copies the next stack into `frames`, innermost first, and returns its depth and metadata.
+    /// A stack deeper than `frames` stays in the buffer.
+    pub fn pop(&mut self, frames: &mut [Frame]) -> Result<(usize, SampleMetadata), PopError> {
+        let per_frame = self.format.words();
+        let room = frames.len().saturating_mul(per_frame).min(self.words.len());
+        let (len, count) =
+            self.ring
+                .pop_slice(&mut self.words[..room])
+                .map_err(|error| match error {
+                    PopError::TooSmall { needed } => PopError::TooSmall {
+                        needed: needed / per_frame,
+                    },
+                    error => error,
+                })?;
+        let words = &self.words[..len];
+        match self.format {
+            FrameFormat::Code => {
+                for (frame, &code) in frames.iter_mut().zip(words) {
+                    *frame = Frame {
+                        code: code as usize,
+                        instr: 0,
+                    };
+                }
+            }
+            FrameFormat::CodeAndInstruction => {
+                for (frame, &[code, instr]) in frames.iter_mut().zip(words.as_chunks::<2>().0) {
+                    *frame = Frame {
+                        code: code as usize,
+                        instr: instr as usize,
+                    };
+                }
+            }
+        }
+        let count = count as usize;
+        Ok((len / per_frame, SampleMetadata { count }))
+    }
+}
+
+/// Unwinds the interrupted thread into the installed [`Recorder`]. Requires successful recovery
+/// initialization and both recovery signals to remain unblocked, as documented by [`unwind`].
 /// `metadata.count` is the number of sampling periods represented by this delivery (including overruns).
 /// Errors and buffer drops retain the same count as a successfully published stack.
 pub fn handler(metadata: SampleMetadata) {
@@ -131,17 +327,39 @@ pub fn handler(metadata: SampleMetadata) {
 }
 
 fn record_stack(frames: &[Frame], metadata: SampleMetadata) {
-    let Some(mut producer) = RECORDS.producer() else {
+    // Taking the records makes this the only producer until they are put back.
+    let records = RECORDS.swap(ptr::null_mut(), Ordering::Acquire);
+    if records.is_null() {
+        // A nested or concurrent handler holds them, or no recorder is installed.
         METRICS
             .contentions
             .fetch_add(metadata.count, Ordering::Relaxed);
         return;
-    };
-    if producer.push_slice(frames, metadata).is_err() {
-        METRICS
-            .buffer_dropped
-            .fetch_add(metadata.count, Ordering::Relaxed);
     }
+    // SAFETY: a recorder frees its records only after taking them back from RECORDS.
+    let pushed = push(unsafe { &*records }, frames, metadata.count);
+    // Release: a dropping recorder frees the records only after this push.
+    RECORDS.store(records, Ordering::Release);
+    if let Err(reason) = pushed {
+        reason.fetch_add(metadata.count, Ordering::Relaxed);
+    }
+}
+
+/// Returns the counter of the drop reason if the stack was not published.
+fn push(records: &Records, frames: &[Frame], count: usize) -> Result<(), &'static AtomicUsize> {
+    // Holding the records already excludes other producers.
+    let Some(mut producer) = records.ring.producer() else {
+        return Err(&METRICS.contentions);
+    };
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    let pushed = match records.format {
+        FrameFormat::Code => producer.push_with(frames.len(), count, |i| [frames[i].code as u64]),
+        FrameFormat::CodeAndInstruction => producer.push_with(frames.len(), count, |i| {
+            let frame = &frames[i];
+            [frame.code as u64, frame.instr as u64]
+        }),
+    };
+    pushed.map_err(|Full| &METRICS.buffer_dropped)
 }
 
 #[derive(Default)]
@@ -297,13 +515,69 @@ fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
         .map_err(|_| Error::Read)
 }
 
+// Serialize tests that inspect the process-wide counters or install a recorder.
+#[cfg(test)]
+static METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Runs under Miri too: no kindasafe and no CPython symbols.
+#[cfg(test)]
+mod recorder_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn handlers_racing_the_drop_never_touch_freed_records() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        const PUSHES: usize = if cfg!(miri) { 40 } else { 20_000 };
+        for format in [FrameFormat::Code, FrameFormat::CodeAndInstruction] {
+            let mut recorder = Recorder::install(MIN_CAPACITY, format).unwrap();
+            let started = Arc::new(AtomicBool::new(false));
+            let handlers: std::vec::Vec<_> = (0..2)
+                .map(|seed| {
+                    let started = started.clone();
+                    std::thread::spawn(move || {
+                        let frames = [Frame {
+                            code: 64 * (seed + 1),
+                            instr: seed,
+                        }; 8];
+                        for i in 0..PUSHES {
+                            record_stack(&frames, SampleMetadata { count: 1 });
+                            if i == 0 {
+                                started.store(true, Ordering::Release);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let mut frames = [Frame::default(); 8];
+            let mut consumer = recorder.consumer();
+            for _ in 0..PUSHES / 4 {
+                if let Ok((depth, metadata)) = consumer.pop(&mut frames) {
+                    assert_eq!((depth, metadata.count), (8, 1));
+                    assert!(frames.iter().all(|frame| *frame == frames[0]));
+                    let seed = frames[0].code / 64 - 1;
+                    let instr = if format == FrameFormat::Code { 0 } else { seed };
+                    assert_eq!(frames[0].instr, instr);
+                }
+            }
+            drop(consumer);
+            // Handlers are still pushing: the drop must wait for whichever holds the records.
+            drop(recorder);
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+            assert!(RECORDS.load(Ordering::Relaxed).is_null());
+        }
+    }
+}
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use std::vec;
-
-    // Serialize tests that inspect the process-wide counters.
-    static METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn init() {
         // SAFETY: tests preserve kindasafe's handlers and do not install other handlers.
@@ -443,37 +717,200 @@ mod tests {
         }
     }
 
+    fn stack(depth: usize, seed: usize) -> vec::Vec<Frame> {
+        (0..depth)
+            .map(|i| Frame {
+                code: 0x1000 * (seed + 1) + 16 * i,
+                instr: usize::MAX - seed - i,
+            })
+            .collect()
+    }
+
+    fn stored(frames: &[Frame], format: FrameFormat) -> vec::Vec<Frame> {
+        frames
+            .iter()
+            .map(|frame| Frame {
+                code: frame.code,
+                instr: if format == FrameFormat::Code {
+                    0
+                } else {
+                    frame.instr
+                },
+            })
+            .collect()
+    }
+
+    const FORMATS: [FrameFormat; 2] = [FrameFormat::Code, FrameFormat::CodeAndInstruction];
+
     #[test]
-    fn recorded_stacks_and_buffer_drops_preserve_period_counts() {
+    fn recorded_stacks_keep_frames_and_counts_in_each_format() {
         let _guard = METRICS_LOCK.lock().unwrap();
-        let frames = [Frame {
-            code: 123,
-            instr: 456,
-        }; MAX_FRAMES];
         let mut output = [Frame::default(); MAX_FRAMES];
-        let mut consumer = consumer().unwrap();
+        for format in FORMATS {
+            let mut recorder = Recorder::install(MIN_CAPACITY, format).unwrap();
+            assert_eq!(
+                (recorder.format(), recorder.capacity()),
+                (format, MIN_CAPACITY)
+            );
+            let mut consumer = recorder.consumer();
+            for (depth, count) in [
+                (1, 1),
+                (MAX_FRAMES, 17),
+                (3, u32::MAX as usize),
+                (2, 1 << 31),
+            ] {
+                let frames = stack(depth, count);
+                record_stack(&frames, SampleMetadata { count });
+                assert_eq!(
+                    consumer.pop(&mut output),
+                    Ok((depth, SampleMetadata { count })),
+                    "{format:?}"
+                );
+                assert_eq!(output[..depth], stored(&frames, format), "{format:?}");
+            }
+            assert_eq!(consumer.pop(&mut output), Err(PopError::Empty));
 
-        record_stack(&frames, SampleMetadata { count: 17 });
-        assert_eq!(
-            consumer.pop_slice(&mut output),
-            Ok((MAX_FRAMES, SampleMetadata { count: 17 }))
-        );
-        assert_eq!(output, frames);
+            record_stack(&stack(3, 5), SampleMetadata { count: 5 });
+            assert_eq!(
+                consumer.pop(&mut output[..2]),
+                Err(PopError::TooSmall { needed: 3 })
+            );
+            assert_eq!(
+                consumer.pop(&mut output),
+                Ok((3, SampleMetadata { count: 5 }))
+            );
+        }
+    }
 
+    #[test]
+    fn a_stack_takes_a_header_word_and_its_format_words_per_frame() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        let mut output = [Frame::default(); MAX_FRAMES];
+        for format in FORMATS {
+            for (capacity, depth) in [(MIN_CAPACITY, MAX_FRAMES), (MIN_CAPACITY * 4, 30)] {
+                let mut recorder = Recorder::install(capacity, format).unwrap();
+                let frames = stack(depth, 1);
+                let fits = capacity / (1 + depth * format.words());
+                let dropped = METRICS.buffer_dropped.load(Ordering::Relaxed);
+                for _ in 0..fits {
+                    record_stack(&frames, SampleMetadata { count: 1 });
+                }
+                assert_eq!(METRICS.buffer_dropped.load(Ordering::Relaxed), dropped);
+                record_stack(&frames, SampleMetadata { count: 23 });
+                assert_eq!(
+                    METRICS.buffer_dropped.load(Ordering::Relaxed),
+                    dropped + 23,
+                    "{format:?} {capacity} {depth}"
+                );
+                let mut consumer = recorder.consumer();
+                for _ in 0..fits {
+                    assert_eq!(
+                        consumer.pop(&mut output),
+                        Ok((depth, SampleMetadata { count: 1 }))
+                    );
+                }
+                assert_eq!(consumer.pop(&mut output), Err(PopError::Empty));
+            }
+        }
+    }
+
+    #[test]
+    fn a_handler_without_the_records_counts_a_contention() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        let frames = stack(4, 0);
         let before = METRICS.contentions.load(Ordering::Relaxed);
-        let mut producer = RECORDS.producer().unwrap();
-        record_stack(&frames, SampleMetadata { count: 19 });
-        assert_eq!(METRICS.contentions.load(Ordering::Relaxed), before + 19);
+        // No recorder is installed.
+        record_stack(&frames, SampleMetadata { count: 3 });
+        assert_eq!(METRICS.contentions.load(Ordering::Relaxed), before + 3);
 
-        while producer
-            .push_slice(&frames, SampleMetadata { count: 1 })
-            .is_ok()
-        {}
-        drop(producer);
-        let before = METRICS.buffer_dropped.load(Ordering::Relaxed);
-        record_stack(&frames, SampleMetadata { count: 23 });
-        assert_eq!(METRICS.buffer_dropped.load(Ordering::Relaxed), before + 23);
-        while consumer.pop_slice(&mut output).is_ok() {}
+        let mut recorder = Recorder::install(MIN_CAPACITY, FrameFormat::Code).unwrap();
+        // A nested or concurrent handler holds the records.
+        let held = RECORDS.swap(ptr::null_mut(), Ordering::Acquire);
+        record_stack(&frames, SampleMetadata { count: 19 });
+        RECORDS.store(held, Ordering::Release);
+        assert_eq!(METRICS.contentions.load(Ordering::Relaxed), before + 22);
+        assert_eq!(
+            recorder.consumer().pop(&mut [Frame::default(); 4]),
+            Err(PopError::Empty)
+        );
+    }
+
+    #[test]
+    fn only_one_recorder_of_a_valid_capacity_is_installed() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        for capacity in [0, MIN_CAPACITY / 2, MIN_CAPACITY + 1, 3 * MIN_CAPACITY] {
+            assert_eq!(
+                Recorder::install(capacity, FrameFormat::Code).err(),
+                Some(RecorderError::Capacity),
+                "{capacity}"
+            );
+        }
+        assert_eq!(
+            Recorder::install(1 << (usize::BITS - 1), FrameFormat::Code).err(),
+            Some(RecorderError::Alloc)
+        );
+        let recorder = Recorder::install(MIN_CAPACITY, FrameFormat::Code).unwrap();
+        assert_eq!(
+            Recorder::install(MIN_CAPACITY, FrameFormat::CodeAndInstruction).err(),
+            Some(RecorderError::AlreadyInstalled)
+        );
+        drop(recorder);
+        assert!(RECORDS.load(Ordering::Relaxed).is_null());
+        let recorder =
+            Recorder::install(MIN_CAPACITY * 2, FrameFormat::CodeAndInstruction).unwrap();
+        assert_eq!(recorder.capacity(), MIN_CAPACITY * 2);
+    }
+
+    #[test]
+    fn dropping_the_recorder_waits_for_the_handler_that_holds_its_records() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        static RETURNED: AtomicBool = AtomicBool::new(false);
+        let mut recorder = Recorder::install(MIN_CAPACITY, FrameFormat::Code).unwrap();
+        let (taken, take) = std::sync::mpsc::channel();
+        let handler = std::thread::spawn(move || {
+            let held = RECORDS.swap(ptr::null_mut(), Ordering::Acquire);
+            assert!(!held.is_null());
+            taken.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: held like a handler does; the recorder cannot free the records meanwhile.
+            let pushed = push(unsafe { &*held }, &stack(2, 0), 1);
+            RETURNED.store(true, Ordering::Relaxed);
+            RECORDS.store(held, Ordering::Release);
+            pushed.is_ok()
+        });
+        take.recv().unwrap();
+        assert_eq!(
+            recorder.consumer().pop(&mut [Frame::default(); 2]),
+            Err(PopError::Empty)
+        );
+        drop(recorder);
+        // The drop returned only after the handler put the records back.
+        assert!(RETURNED.load(Ordering::Relaxed));
+        assert!(handler.join().unwrap());
+        assert!(RECORDS.load(Ordering::Relaxed).is_null());
+        drop(Recorder::install(MIN_CAPACITY, FrameFormat::Code).unwrap());
+    }
+
+    #[test]
+    fn a_recorder_held_past_the_deadline_is_leaked_and_blocks_new_ones() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        let recorder = Recorder::install(MIN_CAPACITY, FrameFormat::Code).unwrap();
+        let held = RECORDS.swap(ptr::null_mut(), Ordering::Acquire);
+        drop(recorder);
+        assert_eq!(
+            Recorder::install(MIN_CAPACITY, FrameFormat::Code).err(),
+            Some(RecorderError::AlreadyInstalled)
+        );
+        // The late handler finds its leaked records alive.
+        // SAFETY: the dropped recorder leaked the records.
+        assert!(push(unsafe { &*held }, &stack(2, 0), 1).is_ok());
+        RECORDS.store(held, Ordering::Release);
+
+        // Reclaim them so that the other tests can install recorders.
+        assert_eq!(RECORDS.swap(ptr::null_mut(), Ordering::Acquire), held);
+        // SAFETY: nothing else refers to the leaked records.
+        drop(unsafe { Box::from_raw(held) });
+        INSTALLED.store(false, Ordering::Release);
     }
 
     #[test]

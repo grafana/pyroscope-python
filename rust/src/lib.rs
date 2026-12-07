@@ -48,6 +48,7 @@ fn at_fork_after_in_child(py: Python<'_>) -> PyResult<()> {
     // TODO: Make the signal profiler fork-safe: disarm ITIMER_PROF and SIGPROF
     // handling in the child and reset ACTIVE/HANDLED_SIGNALS without acquiring
     // mutexes that may have been held by threads that did not survive the fork.
+    // The leaked session also keeps the unwinder's recorder installed.
     memory::postfork_child();
     encode::interner::postfork_child();
     ffikit::stop_profilers(py);
@@ -161,6 +162,7 @@ fn initialize_agent(
     cpu_enabled: bool,
     cpu_implementation: ProfilerImplementation,
     signal_timer: SignalTimer,
+    signal_buffer_size: Option<usize>,
 ) -> bool {
     if !cpu_enabled && !mem_enabled {
         log::error!(
@@ -192,6 +194,7 @@ fn initialize_agent(
                     sampling_rate: sample_rate,
                     signal_timer: signal_timer.into(),
                     lines: line_no.into(),
+                    buffer_size: signal_buffer_size,
                 },
             })
         });
