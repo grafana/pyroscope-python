@@ -1,3 +1,5 @@
+mod reentrant;
+
 use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
 use crate::utils::TimeRange;
 use pyo3::exceptions::PyRuntimeError;

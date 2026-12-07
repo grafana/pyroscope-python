@@ -21,6 +21,23 @@ fn main() {
     cfg.define("Python3_EXECUTABLE", &python_executable);
     cfg.define("Python3_FIND_STRATEGY", "LOCATION");
 
+    // dd's test-build switch (DD_PROFILING_MEMALLOC_ASSERT_ON_REENTRY): abort on
+    // a reentrant allocator hook call instead of skipping it. One switch for
+    // both languages while the port is in progress: the Rust guard
+    // (src/memory/reentrant.rs) and the C++ free hooks. Debugging aid only;
+    // never set it for wheels.
+    println!("cargo:rustc-check-cfg=cfg(memalloc_assert_on_reentry)");
+    println!("cargo:rerun-if-env-changed=PYROSCOPE_MEMALLOC_ASSERT_ON_REENTRY");
+    let assert_on_reentry =
+        env::var_os("PYROSCOPE_MEMALLOC_ASSERT_ON_REENTRY").is_some_and(|v| v == "1");
+    if assert_on_reentry {
+        println!("cargo:rustc-cfg=memalloc_assert_on_reentry");
+    }
+    cfg.define(
+        "MEMALLOC_ASSERT_ON_REENTRY",
+        if assert_on_reentry { "ON" } else { "OFF" },
+    );
+
     pyo3_build_config::use_pyo3_cfgs();
 
     let dst = cfg.build();

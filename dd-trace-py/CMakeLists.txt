@@ -62,7 +62,6 @@ set(MEMALLOC_SOURCES
         ${COLLECTOR_DIR}/_memalloc.cpp
         ${COLLECTOR_DIR}/_memalloc_tb.cpp
         ${COLLECTOR_DIR}/_memalloc_heap.cpp
-        ${COLLECTOR_DIR}/_memalloc_reentrant.cpp
 )
 
 set(FULL_EXTENSION_NAME "datadog_mem_profiler")
@@ -80,6 +79,14 @@ add_library(pyroscope_memalloc OBJECT ${MEMALLOC_SOURCES})
 target_link_libraries(pyroscope_memalloc PRIVATE pyroscope_common absl::flat_hash_map)
 
 target_compile_options(pyroscope_memalloc PRIVATE -Werror)
+
+# Enable allocator-hook reentry assertions in test builds. Pyroscope patch: rust/build.rs
+# turns this on when PYROSCOPE_MEMALLOC_ASSERT_ON_REENTRY=1 is set in the build environment
+# (upstream: setup.py and DD_PROFILING_MEMALLOC_ASSERT_ON_REENTRY).
+if(MEMALLOC_ASSERT_ON_REENTRY)
+    message(STATUS "MEMALLOC_ASSERT_ON_REENTRY enabled: will abort on reentrant allocator hook calls")
+    target_compile_definitions(pyroscope_memalloc PRIVATE MEMALLOC_ASSERT_ON_REENTRY)
+endif()
 
 add_library(${FULL_EXTENSION_NAME} STATIC
         $<TARGET_OBJECTS:pyroscope_memalloc>

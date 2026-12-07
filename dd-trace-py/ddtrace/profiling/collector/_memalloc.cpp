@@ -9,9 +9,11 @@
 
 #include "_memalloc_debug.h"
 #include "_memalloc_heap.h"
-#include "_memalloc_reentrant.h"
 #include "_memalloc_tb.h"
 #include "_pymacro.h"
+// Pyroscope patch: the reentrancy guard and _MEMALLOC_ON_THREAD are ported to Rust.
+// #include "_memalloc_reentrant.h"
+#include "ReentrantGuard.h"
 
 // Pyroscope patch: Pyroscope uses its Rust profile builder and does not provide
 // Datadog's ddup interface.
@@ -77,7 +79,8 @@ memalloc_free(void* Py_UNUSED(ctx), void* ptr)
      * In production we can't abort or skip untrack (skipping would leak
      * heap tracker entries), so we just let it proceed — direct struct
      * access frame walking avoids calling CPython APIs that could free and is thus safe. */
-    if (_MEMALLOC_ON_THREAD) {
+    // Pyroscope patch: the flag lives in Rust.
+    if (pyroscope_memalloc_on_thread()) {
         _memalloc_abort_free_reentry();
     }
 #endif // MEMALLOC_ASSERT_ON_REENTRY
@@ -184,7 +187,8 @@ memalloc_free_mem(void* Py_UNUSED(ctx), void* ptr)
         return;
 
 #ifdef MEMALLOC_ASSERT_ON_REENTRY
-    if (_MEMALLOC_ON_THREAD) {
+    // Pyroscope patch: the flag lives in Rust.
+    if (pyroscope_memalloc_on_thread()) {
         _memalloc_abort_free_reentry();
     }
 #endif // MEMALLOC_ASSERT_ON_REENTRY

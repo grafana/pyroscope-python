@@ -45,6 +45,26 @@ void pyroscope_push_sample(PprofBuilderType builder_type,
                            uintptr_t len,
                            const FFISampleValues *values);
 
+/*
+ Whether the allocator hook flag is set on the calling thread (dd reads
+ `_MEMALLOC_ON_THREAD` directly).
+ */
+bool pyroscope_memalloc_on_thread(void);
+
+/*
+ Acquire the calling thread's reentrancy guard. Returns false, and does
+ not acquire, on a reentrant call (assert builds abort instead). After
+ true, the caller owns the guard and must release it exactly once, on the
+ same thread, with `pyroscope_memalloc_reentrant_release`.
+ */
+bool pyroscope_memalloc_reentrant_acquire(void);
+
+/*
+ Release a guard acquired by `pyroscope_memalloc_reentrant_acquire`. Call
+ it only if that returned true.
+ */
+void pyroscope_memalloc_reentrant_release(void);
+
 extern void memalloc_heap_postfork_child(void);
 
 FFIInternedString pyroscope_string_table_intern_utf8(FFIStringView s);

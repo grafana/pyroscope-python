@@ -12,6 +12,7 @@ include dd-trace-py/LICENSE.Apache
 include dd-trace-py/LICENSE.BSD3
 include dd-trace-py/NOTICE
 include dd-trace-py/pyroscope/Pyroscope.h
+include dd-trace-py/pyroscope/ReentrantGuard.h
 recursive-include dd-trace-py/ddtrace *.h
 recursive-include dd-trace-py/ddtrace *.cpp
 recursive-include dd-trace-py/ddtrace *.hpp

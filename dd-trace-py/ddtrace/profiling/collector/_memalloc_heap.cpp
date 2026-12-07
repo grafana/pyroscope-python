@@ -11,9 +11,12 @@
 #include "_memalloc_debug.h"
 #include "_memalloc_gc_guard.hpp"
 #include "_memalloc_heap.h"
-#include "_memalloc_reentrant.h"
 #include "_memalloc_tb.h"
 #include "_pymacro.h"
+// Pyroscope patch: the reentrancy guard is ported to Rust; ReentrantGuard.h wraps it
+// in the same memalloc_reentrant_guard_t.
+// #include "_memalloc_reentrant.h"
+#include "ReentrantGuard.h"
 
 // Pyroscope patch: Pyroscope's CMake build always provides Abseil, including
 // debug builds, so use the same heap-map implementation in every build mode.
