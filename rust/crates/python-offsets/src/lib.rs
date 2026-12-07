@@ -1,4 +1,5 @@
-//! Checked CPython layouts for the signal sampler, selected by pyo3's Python version cfgs.
+//! Checked CPython layouts for the signal sampler and the memory profiler's traceback walk,
+//! selected by pyo3's Python version cfgs.
 //! `build.rs` compares the selected files with the target interpreter's headers. To regenerate
 //! them, build with `PYROSCOPE_UPDATE_PYTHON_LAYOUTS=1` and `Python3_EXECUTABLE` / `PYO3_PYTHON`
 //! pointing to that interpreter. Supports CPython 3.11 to 3.15.

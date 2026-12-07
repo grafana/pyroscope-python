@@ -56,11 +56,9 @@ if (NOT TARGET Python3::Python)
 endif ()
 
 set(COLLECTOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ddtrace/profiling/collector)
-set(PROFILING_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ddtrace/internal/datadog/profiling)
 
 set(MEMALLOC_SOURCES
         ${COLLECTOR_DIR}/_memalloc.cpp
-        ${COLLECTOR_DIR}/_memalloc_tb.cpp
         ${COLLECTOR_DIR}/_memalloc_heap.cpp
 )
 
@@ -70,7 +68,6 @@ add_library(pyroscope_common INTERFACE)
 target_include_directories(pyroscope_common INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/pyroscope
         ${COLLECTOR_DIR}
-        ${PROFILING_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/../rust/include
 )
 target_include_directories(pyroscope_common SYSTEM INTERFACE ${Python3_INCLUDE_DIRS})

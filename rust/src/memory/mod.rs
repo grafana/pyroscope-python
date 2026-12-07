@@ -1,4 +1,9 @@
+#[cfg(all(test, not(miri)))]
+mod cpython_tests;
+mod frame;
+mod linetable;
 mod reentrant;
+mod traceback;
 
 use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
 use crate::utils::TimeRange;

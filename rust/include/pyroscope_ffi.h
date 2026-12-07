@@ -10,9 +10,27 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/*
+ The maximum number of frames we can collect for a traceback.
+ Limited by the backend's maximum accepted frame count.
+ */
+#define TRACEBACK_MAX_NFRAME 600
+
+/*
+ The maximum number of traceback samples we can store in the heap profiler
+ (dd: `UINT16_MAX`, spelled out for cbindgen).
+ */
+#define TRACEBACK_ARRAY_MAX_COUNT 65535
+
 typedef enum {
   PprofBuilderType_Memory,
 } PprofBuilderType;
+
+/*
+ dd's `traceback_t`. Its `birth_ns` is not kept: Pyroscope exports no
+ object ages.
+ */
+typedef struct Traceback Traceback;
 
 typedef struct {
   uint32_t index;
@@ -64,6 +82,51 @@ bool pyroscope_memalloc_reentrant_acquire(void);
  it only if that returned true.
  */
 void pyroscope_memalloc_reentrant_release(void);
+
+/*
+ dd's `traceback_t` constructor; collects the current thread's frames.
+ Unsafe: needs the GIL. Free the result with `pyroscope_traceback_free`.
+ */
+Traceback *pyroscope_traceback_new(uintptr_t size,
+                                   uintptr_t weighted_size,
+                                   uint16_t max_nframe,
+                                   PyMemAllocatorDomain domain);
+
+/*
+ Free a traceback from `pyroscope_traceback_new`.
+ */
+void pyroscope_traceback_free(Traceback *tb);
+
+/*
+ `traceback_t::init_sample`. Unsafe: needs the GIL.
+ */
+void pyroscope_traceback_init_sample(Traceback *tb,
+                                     uintptr_t size,
+                                     uintptr_t weighted_size,
+                                     uint16_t max_nframe,
+                                     PyMemAllocatorDomain domain);
+
+/*
+ `traceback_t::sample.clear()`.
+ */
+void pyroscope_traceback_clear(Traceback *tb);
+
+/*
+ `traceback_t::sample.export_sample()`.
+ */
+void pyroscope_traceback_export_sample(Traceback *tb);
+
+/*
+ `traceback_t::sample.reset_alloc()`.
+ */
+void pyroscope_traceback_reset_alloc(Traceback *tb);
+
+/*
+ `traceback_t::sample.push_heap(size, count)`.
+ */
+void pyroscope_traceback_push_heap(Traceback *tb,
+                                   uintptr_t size,
+                                   uintptr_t count);
 
 extern void memalloc_heap_postfork_child(void);
 

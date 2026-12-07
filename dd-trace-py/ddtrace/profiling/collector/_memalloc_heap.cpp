@@ -11,7 +11,10 @@
 #include "_memalloc_debug.h"
 #include "_memalloc_gc_guard.hpp"
 #include "_memalloc_heap.h"
-#include "_memalloc_tb.h"
+// Pyroscope patch: traceback collection is ported to Rust; Traceback.h wraps it
+// in the same traceback_t.
+// #include "_memalloc_tb.h"
+#include "Traceback.h"
 #include "_pymacro.h"
 // Pyroscope patch: the reentrancy guard is ported to Rust; ReentrantGuard.h wraps it
 // in the same memalloc_reentrant_guard_t.

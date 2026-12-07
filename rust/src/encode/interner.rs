@@ -14,17 +14,28 @@ pub fn string_table() -> &'static Mutex<StringTable> {
     STRING_TABLE.mutex()
 }
 
+/// Interns `s` in the shared table. An empty string, or a poisoned table, gives
+/// index 0 (the empty string).
+///
+/// Takes only this table's lock, and allocates only with the Rust allocator, so
+/// the memory profiler's allocator hooks may call it.
+pub(crate) fn intern(s: &str) -> FFIInternedString {
+    if s.is_empty() {
+        return StringID::empty_ffi_string();
+    }
+    match STRING_TABLE.mutex().lock() {
+        Ok(mut string_table) => (&string_table.add(s)).into(),
+        Err(_) => StringID::empty_ffi_string(),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pyroscope_string_table_intern_utf8(s: FFIStringView) -> FFIInternedString {
     if s.data.is_null() || s.len == 0 {
         return StringID::empty_ffi_string();
     }
     let bytes = unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len) };
-    let s = std::str::from_utf8(bytes).unwrap_or("<non-utf8>");
-    match STRING_TABLE.mutex().lock() {
-        Ok(mut string_table) => (&string_table.add(s)).into(),
-        Err(_) => StringID::empty_ffi_string(),
-    }
+    intern(std::str::from_utf8(bytes).unwrap_or("<non-utf8>"))
 }
 
 #[unsafe(no_mangle)]
@@ -33,11 +44,7 @@ pub extern "C" fn pyroscope_string_table_intern_ascii(s: FFIStringView) -> FFIIn
         return StringID::empty_ffi_string();
     }
     let bytes = unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len) };
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-    match STRING_TABLE.mutex().lock() {
-        Ok(mut string_table) => (&string_table.add(s)).into(),
-        Err(_) => StringID::empty_ffi_string(),
-    }
+    intern(unsafe { std::str::from_utf8_unchecked(bytes) })
 }
 
 pub fn clear() {

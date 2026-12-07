@@ -7,6 +7,8 @@
  * _memalloc.cpp's free hooks check the flag in assert builds. It goes away
  * once those files are ported. */
 
+#include <Python.h> // before pyroscope_ffi.h, which uses PyMemAllocatorDomain
+
 #include <cstdlib>
 #include <unistd.h>
 

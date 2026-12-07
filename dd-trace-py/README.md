@@ -8,7 +8,8 @@ Origin: [grafana/dd-trace-py](https://github.com/grafana/dd-trace-py) commit
 This directory was a git submodule; it now holds only the files the build
 compiles or includes, at their upstream paths. Pyroscope changes are marked
 `// Pyroscope patch:`; the headers in `pyroscope/` are Pyroscope's own
-(`ReentrantGuard.h` bridges the remaining C++ to the Rust reentrancy guard).
+(`ReentrantGuard.h` and `Traceback.h` bridge the remaining C++ to the Rust
+reentrancy guard and traceback collection).
 
 This code is being ported to Rust in `rust/src/memory/`. Ported files are
 removed from here, and the directory goes away when the port is complete.

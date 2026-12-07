@@ -9,7 +9,10 @@
 
 #include "_memalloc_debug.h"
 #include "_memalloc_heap.h"
-#include "_memalloc_tb.h"
+// Pyroscope patch: traceback collection is ported to Rust; Traceback.h provides
+// TRACEBACK_MAX_NFRAME.
+// #include "_memalloc_tb.h"
+#include "Traceback.h"
 #include "_pymacro.h"
 // Pyroscope patch: the reentrancy guard and _MEMALLOC_ON_THREAD are ported to Rust.
 // #include "_memalloc_reentrant.h"
