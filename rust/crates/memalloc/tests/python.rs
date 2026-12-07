@@ -228,7 +228,7 @@ impl Profile {
                         || file.ends_with(".py")
                         // CPython 3.12 and 3.13 run a Python __init__ called by type.__call__
                         // above a shim frame of the `_Py_InitCleanup` code object, owned by the
-                        // thread like upstream reads it.
+                        // thread.
                         || (name == "__init__" && file == "__init__" && *line == 0);
                     assert!(known, "unexpected file {file} for {name}");
                     (name.clone(), *line)

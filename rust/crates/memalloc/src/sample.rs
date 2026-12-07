@@ -1,7 +1,4 @@
 //! One allocation sample: interned frames plus allocation and heap values.
-//!
-//! Port of `Pyroscope::Sample` (`pyroscope/Pyroscope.h` of the former dd-trace-py fork), which
-//! stood in for upstream's libdatadog-backed `Datadog::Sample`.
 
 use crate::Sink;
 use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};

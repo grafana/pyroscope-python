@@ -1,8 +1,8 @@
 //! The heap tracker's sampling-interval draws.
 //!
-//! Upstream draws with libstdc++'s `std::minstd_rand` and
-//! `std::exponential_distribution<double>`. This is a bit-exact port of both, so a build with the
-//! same seed samples the same allocations as the C++ implementation did on Linux.
+//! A port of libstdc++'s `std::minstd_rand` and `std::exponential_distribution<double>`,
+//! bit-exact against libstdc++ on Linux: small, allocation-free and lock-free, as the allocator
+//! hooks need.
 
 /// `std::minstd_rand`: `x = x * 48271 mod (2^31 - 1)`. All state lives in the object, so it is
 /// fork-safe, unlike `rand()`.

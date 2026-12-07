@@ -1,5 +1,5 @@
-//! A sampled allocation's stack and values. Port of `_memalloc_tb.cpp`, collecting the stack
-//! with the signal sampler's walker and resolver instead of upstream's own frame walk.
+//! A sampled allocation's stack and values, collected with the signal sampler's walker and
+//! resolver.
 
 use crate::Sink;
 use crate::sample::Sample;
@@ -17,7 +17,7 @@ pub const TRACEBACK_MAX_NFRAME: u16 = 600;
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
 /// The frame appended when frames were dropped, and the only frame of a stack deeper than the
-/// walker visits. Upstream appends `"<N frame(s) omitted>"`; this appends one countless marker.
+/// walker visits.
 pub const TRUNCATED_MARKER: &str = "<truncated>";
 
 /// The walker's frame buffer and the resolver's decoding storage, allocated once per profiler
@@ -38,7 +38,6 @@ impl StackReader {
 
 pub(crate) struct Traceback {
     pub(crate) sample: Sample,
-    // Upstream also records a monotonic birth timestamp; Pyroscope profiles do not carry it.
 }
 
 impl Traceback {
@@ -82,7 +81,6 @@ impl Traceback {
         let adjusted_size = size.max(1);
         let count = (weighted_size as f64 / adjusted_size as f64) as usize;
         self.sample.push_alloc(weighted_size, count);
-        // Upstream pushes the allocator domain and the thread id here. Pyroscope exports neither.
 
         // SAFETY: the caller's contract.
         unsafe { push_stacktrace(&mut self.sample, max_nframe, reader, sink) };
@@ -93,7 +91,6 @@ impl Traceback {
 /// weight under it, so the profile totals stay unbiased.
 fn unwind_error_marker(error: Error) -> &'static str {
     match error {
-        // Upstream's markers for these two.
         Error::NoThreadState => "<no thread state>",
         Error::EmptyStack => "<no Python frames>",
         Error::Truncated => TRUNCATED_MARKER,
@@ -127,8 +124,8 @@ unsafe fn push_stacktrace(
     reader: &mut StackReader,
     sink: &dyn Sink,
 ) {
-    // Upstream calls PyThreadState_Get, which aborts the process when there is no thread state.
-    // The unchecked variant keeps the hook alive and reports the condition as a frame instead.
+    // PyThreadState_Get would abort the process when there is no thread state. The unchecked
+    // variant keeps the hook alive and reports the condition as a frame instead.
     // SAFETY: reads the calling thread's thread-state pointer.
     let tstate = unsafe { pyo3_ffi::compat::PyThreadState_GetUnchecked() } as usize;
     let StackReader { frames, resolver } = reader;

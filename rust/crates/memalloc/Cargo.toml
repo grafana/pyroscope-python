@@ -8,7 +8,6 @@ license = "Apache-2.0"
 
 [features]
 # Abort on a reentrant allocator hook instead of skipping the nested sample, for tests.
-# Upstream's MEMALLOC_ASSERT_ON_REENTRY.
 assert-on-reentry = []
 
 [dependencies]

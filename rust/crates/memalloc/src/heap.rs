@@ -1,5 +1,4 @@
-//! Heap tracking: allocation sampling and the live-allocation table. Port of
-//! `_memalloc_heap.cpp`.
+//! Heap tracking: allocation sampling and the live-allocation table.
 //!
 //! How heap profiler sampling works:
 //!
@@ -82,10 +81,10 @@ pub(crate) struct HeapTracker {
     allocs: HashMap<usize, Box<Traceback>>,
     /// Bytes allocated since the last sample was collected.
     allocated_memory: u64,
-    /// Samples silently dropped because `allocs` hit [`TRACEBACK_ARRAY_MAX_COUNT`]. Upstream
-    /// reports it through its profile statistics, which Pyroscope profiles do not carry.
+    /// Samples silently dropped because `allocs` hit [`TRACEBACK_ARRAY_MAX_COUNT`]. Pyroscope
+    /// profiles have no place to report it.
     cap_drops: usize,
-    /// Recycled tracebacks, moved to and from `allocs` as boxes like upstream's `unique_ptr`s.
+    /// Recycled tracebacks, moved to and from `allocs` as boxes.
     #[allow(clippy::vec_box, reason = "boxes move between `allocs` and the pool")]
     pool: Vec<Box<Traceback>>,
     /// Taken while a sampled allocation collects its stack outside the tracker borrow.
@@ -148,7 +147,7 @@ impl HeapTracker {
     /// Tracks an allocation that was sampled.
     fn add_sample(&mut self, ptr: usize, traceback: Box<Traceback>) {
         // This should always be a new insertion. If not, we failed to untrack a previous
-        // allocation at the same address; replace it like upstream's insert_or_assign.
+        // allocation at the same address; replace it.
         // That happens when an extension frees hooked memory through an unhooked domain.
         let previous = self.allocs.insert(ptr, traceback);
         if let Some(previous) = previous {
@@ -183,8 +182,7 @@ impl HeapTracker {
     }
 
     /// Resets the state after fork, in the child, before any Python code runs. Otherwise the
-    /// profiler could run with inconsistent state inherited from the parent and crash
-    /// (upstream incident-48649).
+    /// profiler could run with inconsistent state inherited from the parent and crash.
     fn postfork_child(&mut self) {
         self.pool.clear();
         self.allocs.clear();
@@ -276,7 +274,7 @@ pub(crate) fn postfork_child() {
 /// Disables the garbage collector while held, restoring it if it was enabled.
 ///
 /// Before 3.12, collecting tracebacks inside the allocator hook could trigger garbage collection
-/// (upstream PR #14550, a realloc + GC use-after-free): the collection runs arbitrary code,
+/// (dd-trace-py PR #14550, a realloc + GC use-after-free): the collection runs arbitrary code,
 /// can release the GIL, and can visit a data structure whose reallocation already happened but
 /// whose pointer our wrapper has not returned yet. 3.12 only schedules GC from allocations.
 #[cfg(not(Py_3_12))]

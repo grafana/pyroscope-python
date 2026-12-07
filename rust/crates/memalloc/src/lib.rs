@@ -1,16 +1,15 @@
-//! CPython allocation and heap profiler: a Rust port of Datadog dd-trace-py's memalloc
-//! (`ddtrace/profiling/collector/_memalloc*.cpp`), staying close to its structure:
+//! CPython allocation and heap profiler, derived from dd-trace-py's memalloc.
 //!
-//! | module        | upstream                                                     |
-//! |---------------|--------------------------------------------------------------|
-//! | this file     | `_memalloc.cpp`: allocator hooks, start and stop              |
-//! | [`heap`]      | `_memalloc_heap.cpp`: sampling and the live-allocation table  |
-//! | `traceback`   | `_memalloc_tb.cpp`: stack collection                          |
-//! | `reentrant`   | `_memalloc_reentrant.h`                                       |
-//! | `sample`      | `Pyroscope::Sample` of the former dd-trace-py fork             |
-//! | `rng`         | libstdc++'s `minstd_rand` and `exponential_distribution`      |
+//! | module        | contents                                         |
+//! |---------------|--------------------------------------------------|
+//! | this file     | allocator hooks, start and stop                  |
+//! | `heap`        | sampling and the live-allocation table           |
+//! | `traceback`   | stack collection                                 |
+//! | `reentrant`   | per-thread reentrancy protection                 |
+//! | `sample`      | one sample's frames and values                   |
+//! | `rng`         | the sampling-interval draws                      |
 //!
-//! Unlike upstream, the stack of a sampled allocation comes from the signal sampler's walker
+//! The stack of a sampled allocation comes from the signal sampler's walker
 //! (`pyroscope_python_unwind`) and resolver (`pyroscope_python_resolve`), which read through
 //! kindasafe. Their rules apply: an invalid frame owner or code object, a chain longer than
 //! the walker visits, or a failed resolution replaces the whole stack with one marker frame,
@@ -26,12 +25,11 @@
 //! CPython 3.12 a subinterpreter can have its own GIL, so threads of different interpreters run
 //! the hooks concurrently. Only threads of the main interpreter touch the heap tracker: while
 //! other interpreters exist, the hooks of their threads, and of a thread without a thread
-//! state, only delegate to the saved allocator (see [`tracking_thread`]). An interpreter with its own GIL also has its own
-//! object allocator, so it never frees memory the main interpreter tracks. With that, the main
-//! GIL protects all state here: [`start`], [`stop`], [`export_heap`] and [`postfork_child`]
-//! must be called with it from the main interpreter. Upstream assumes a single GIL and races
-//! on its tracker under own-GIL subinterpreters. Supports CPython 3.11 to 3.15, default (GIL)
-//! build, 64-bit targets.
+//! state, only delegate to the saved allocator (see `tracking_thread`). An interpreter with
+//! its own GIL also has its own object allocator, so it never frees memory the main
+//! interpreter tracks. With that, the main GIL protects all state here: [`start`], [`stop`],
+//! [`export_heap`] and [`postfork_child`] must be called with it from the main interpreter.
+//! Supports CPython 3.11 to 3.15, default (GIL) build, 64-bit targets.
 
 #[cfg(any(PyPy, GraalPy, Py_GIL_DISABLED, Py_LIMITED_API))]
 compile_error!("memalloc requires a default GIL CPython build with the full C API");
@@ -70,7 +68,7 @@ pub enum StartError {
 }
 
 impl StartError {
-    /// Upstream raises `ValueError` for these and `RuntimeError` otherwise.
+    /// Whether the Python API raises this as `ValueError` rather than `RuntimeError`.
     pub fn is_value_error(self) -> bool {
         matches!(self, Self::InvalidMaxNframe | Self::InvalidHeapSampleSize)
     }
@@ -166,11 +164,11 @@ impl DomainState {
         // SAFETY: the caller holds the GIL.
         unsafe { PyMem_GetAllocator(self.domain, &mut current) };
         if current.ctx == self.ctx() {
-            // Only our hooks use this context. They are still installed: another wrapper (such as tracemalloc) saved them
-            // while we ran, our stop() replaced that wrapper, and its own stop restored our
-            // hooks. Saving them as the original allocator would make every hook call itself,
-            // so keep the original saved and published by the previous start. Upstream saves
-            // them and recurses until the stack overflows.
+            // Only our hooks use this context. They are still installed: another wrapper (such
+            // as tracemalloc) saved them while we ran, our stop() replaced that wrapper, and its
+            // own stop restored our hooks. Saving them as the original allocator would make
+            // every hook call itself, so keep the original saved and published by the previous
+            // start.
             if self.saved().is_some() {
                 self.installed.store(true, Ordering::Relaxed);
                 return;

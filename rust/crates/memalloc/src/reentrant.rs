@@ -1,4 +1,4 @@
-//! Per-thread reentrancy protection for the allocator hook. Port of `_memalloc_reentrant.h`.
+//! Per-thread reentrancy protection for the allocator hook.
 
 use core::cell::Cell;
 
