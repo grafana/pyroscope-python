@@ -14,10 +14,58 @@
 //! never run concurrently with each other or with start/stop, and dd protects
 //! the state they share (the contexts, `memalloc_enabled`, the heap tracker)
 //! with the GIL alone: [`GilCell`] here. (`PYMEM_DOMAIN_RAW` may be called
-//! without the GIL and is not hooked.) The one exception is the saved
+//! without the GIL and is not hooked.) The exceptions are the saved
 //! allocator, which dd publishes with an atomic pointer into a two-slot buffer
-//! ([`SavedAllocator`]). Free-threaded CPython is unsupported: the build
-//! rejects `Py_GIL_DISABLED`.
+//! ([`SavedAllocator`]), and the tracked flag of each context, an atomic that
+//! the hooks read. Free-threaded CPython is unsupported: the build rejects
+//! `Py_GIL_DISABLED`.
+//!
+//! # Other allocator layers
+//!
+//! The allocators of a domain form a chain: each layer (tracemalloc, another
+//! profiler) saves the allocator it found when it started, forwards to it,
+//! and puts it back when it stops. dd saves whatever is installed when it
+//! starts and puts it back when it stops, whatever is installed then. With
+//! another layer, that breaks the chain (reproducers for each):
+//! - tracemalloc started first (e.g. `PYTHONTRACEMALLOC=1`) and stopped while
+//!   the profiler runs: `tracemalloc.stop()` puts back what it saved, which
+//!   also removes the hooks, and frees its state. The profiler's stop (or the
+//!   atexit one, at a normal exit) then put tracemalloc's stopped hooks back,
+//!   which crashed at the next allocation on 3.11 and 3.12.
+//! - tracemalloc started after the profiler: the profiler's stop removed
+//!   tracemalloc's hooks too, while tracemalloc still believed it traced. When
+//!   tracemalloc stopped, it put the profiler's hooks back, and the next start
+//!   saved the hooks themselves as the allocator to forward to: the free hook
+//!   looped forever with the GIL held, and the malloc hook overflowed the
+//!   stack.
+//!
+//! Pyroscope deviation, per domain (`MemallocContext::install` and
+//! `uninstall`), with `chained` recording that the hooks are, or may still
+//! be, in the domain's chain:
+//! - Stop puts the saved allocator back only if the hooks are on top. Below
+//!   another layer, which saved them and forwards to them, they stay in the
+//!   chain and pass every call through: the domain stops being tracked, and
+//!   the hooks, their context and the published saved allocator stay valid
+//!   (they are statics, and the published slot is never cleared). A later
+//!   stop, also while not started, takes them out once they are on top again.
+//! - Start never saves the hooks themselves. On top already (put back by a
+//!   layer that stopped), they forward to the published saved allocator,
+//!   which is the allocator below them: the hooks are only ever installed
+//!   right after it is published, a layer that saved them puts them back
+//!   above that same allocator, and the next save only comes after a stop
+//!   found them on top and took them out. Start reuses it and only enables
+//!   tracking.
+//! - Start with the hooks left below another layer cannot see whether they
+//!   are still in the chain: a layer below them that stopped may have taken
+//!   them out with it, as `tracemalloc.stop()` does. It probes: one block
+//!   allocated and freed through the domain while the hooks track, with
+//!   sampling suspended ([`heap::memalloc_heap_count_bytes_no_sampling`]).
+//!   If the hooks saw it, they are re-enabled where they are. If not, nothing
+//!   in the chain calls them (a layer that forwards some allocations only
+//!   could, and is not supported), and they are installed again, which
+//!   publishes a new saved allocator.
+//! - Otherwise start saves the current allocator and installs the hooks, as
+//!   dd does.
 //!
 //! # The MEM domain
 //!
@@ -42,7 +90,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::ffi::{PyMem_GetAllocator, PyMem_SetAllocator, PyMemAllocatorDomain, PyMemAllocatorEx};
@@ -65,6 +113,13 @@ struct MemallocContext {
     max_nframe: GilCell<u16>,
     /// The allocator the hooks forward to.
     saved_alloc: SavedAllocator,
+    /// Pyroscope: the domain is tracked, and the hooks report to the heap
+    /// tracker; otherwise they pass every call through (see the module docs).
+    tracked: AtomicBool,
+    /// Pyroscope: the hooks are, or may still be, in the domain's allocator
+    /// chain: from their installation until a stop finds them on top and
+    /// puts the saved allocator back.
+    chained: GilCell<bool>,
 }
 
 /// We only support being started once, so we use a global context for the
@@ -83,15 +138,17 @@ static GLOBAL_MEMALLOC_CTX_MEM: MemallocContext =
 /// next [`memalloc_stop`].
 static MEMALLOC_ENABLED: GilCell<bool> = GilCell::new(false);
 
-/// dd's `memalloc_mem_installed`: true only while MEM-domain hooks are
-/// installed (between start() with the caller's mem_domain_enabled=true and
-/// the next stop()).
-#[cfg(Py_3_12)]
-static MEMALLOC_MEM_INSTALLED: GilCell<bool> = GilCell::new(false);
+// dd's memalloc_mem_installed (true while the MEM-domain hooks are installed)
+// is the MEM context's tracked flag here: hooks can stay installed after a
+// stop (see the module docs).
 
 // Pyroscope patch: dd's memalloc_fork_handler_once_flag is not needed: the
 // heap tracker's fork handler (heap::memalloc_heap_postfork_child) is called
 // from the os.register_at_fork handler that lib.rs registers.
+
+/// The size of the block that [`MemallocContext::install`] probes the chain
+/// with.
+const PROBE_SIZE: usize = 64;
 
 impl MemallocContext {
     const fn new(domain: PyMemAllocatorDomain) -> Self {
@@ -99,10 +156,13 @@ impl MemallocContext {
             domain,
             max_nframe: GilCell::new(0),
             saved_alloc: SavedAllocator::new(),
+            tracked: AtomicBool::new(false),
+            chained: GilCell::new(false),
         }
     }
 
-    /// The `ctx` the hooks of this context are installed with.
+    /// The `ctx` the hooks of this context are installed with, which
+    /// identifies them (see [`MemallocContext::is_hooks`]).
     fn as_ctx(&'static self) -> *mut c_void {
         ptr::from_ref(self).cast_mut().cast()
     }
@@ -116,6 +176,15 @@ impl MemallocContext {
     unsafe fn from_ctx(ctx: *mut c_void) -> &'static Self {
         // SAFETY: see above; the contexts are statics.
         unsafe { &*ctx.cast::<Self>().cast_const() }
+    }
+
+    /// Whether the domain is tracked. Otherwise the hooks only forward the
+    /// call (see the module docs).
+    #[inline(always)]
+    fn is_tracked(&self) -> bool {
+        // Relaxed: start and stop store it with the GIL held, which orders it
+        // for the hooks, which hold the GIL too.
+        self.tracked.load(Ordering::Relaxed)
     }
 
     /// Track an allocation of `size` bytes at `ptr`, which the saved allocator
@@ -142,36 +211,147 @@ impl MemallocContext {
         }
     }
 
-    /// Install the hooks on this context's domain, after saving the domain's
-    /// current allocator for them (dd's per-domain block in `memalloc_start`).
-    ///
-    /// # Safety
-    ///
-    /// The calling thread holds the GIL. Called by [`memalloc_start`] only,
-    /// while the hooks are not installed.
-    unsafe fn install(&'static self) {
-        let mut alloc = self.hooks();
-
-        // SAFETY: the GIL is held; called by memalloc_start only.
-        unsafe { self.saved_alloc.save(self.domain) };
-        // SAFETY: `alloc` is a complete allocator; CPython copies it. The hooks
-        // forward to the allocator saved above.
-        unsafe { PyMem_SetAllocator(self.domain, &mut alloc) };
+    /// Whether `alloc` is this context's hooks. The `ctx` is enough: no other
+    /// allocator has this context as its `ctx`, while function addresses are
+    /// not a reliable identity (codegen may duplicate or merge functions).
+    fn is_hooks(&'static self, alloc: &PyMemAllocatorEx) -> bool {
+        alloc.ctx == self.as_ctx()
     }
 
-    /// Put the saved allocator back on this context's domain (dd's
-    /// per-domain block in `memalloc_stop`).
+    /// Make sure that the hooks are in the domain's allocator chain, and
+    /// forward to the allocator below them (dd's per-domain block in
+    /// `memalloc_start`). The domain is not tracked yet: see
+    /// [`Self::enable`].
     ///
-    /// # Safety
+    /// Pyroscope deviation: dd always saves the current allocator and
+    /// installs the hooks over it. This never saves the hooks themselves, and
+    /// reuses hooks that are still in the chain (see "Other allocator layers"
+    /// in the module docs).
+    fn install(&'static self, py: Python<'_>) {
+        let current = current_allocator(py, self.domain);
+        if self.is_hooks(&current) {
+            // On top: put back by a layer that saved them (or still there).
+            // They forward to the published saved allocator, which is the
+            // allocator below them. Saving them instead made them forward to
+            // themselves forever (the restart hang).
+            debug_assert!(self.saved_alloc.load().is_some());
+        } else if !self.chained.get(py) || !self.reaches_hooks(py) {
+            // Not in the chain: save the current allocator and install the
+            // hooks over it, as dd does.
+            //
+            // SAFETY: the GIL is held (the token), and this is the only
+            // writer. Hooks reached through a layer that just took them out
+            // read the published slot, not the one save writes.
+            unsafe { self.saved_alloc.save(py, current) };
+            let mut alloc = self.hooks();
+            // SAFETY: `alloc` is a complete allocator; CPython copies it. The
+            // hooks forward to the allocator saved above.
+            unsafe { PyMem_SetAllocator(self.domain, &mut alloc) };
+        }
+        // Else, below another layer that forwards to them: re-enabled where
+        // they are.
+        self.chained.set(py, true);
+    }
+
+    /// Track the domain: from now on the hooks report to the heap tracker.
+    fn enable(&self) {
+        self.tracked.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the hooks, left in the chain below another layer by an earlier
+    /// stop, still see the domain's allocations: that layer may have been
+    /// taken out since by one below it, together with the hooks (see the
+    /// module docs). One block is allocated and freed through the domain
+    /// while the hooks track; the heap tracker counts the
+    /// bytes they see, with sampling suspended. A failed allocation proves
+    /// nothing, and counts as seen: re-enabling hooks that nothing calls only
+    /// loses samples, while installing them again under a layer that still
+    /// calls them would make them forward to themselves.
+    fn reaches_hooks(&self, py: Python<'_>) -> bool {
+        let mut allocated = true;
+        self.enable();
+        let seen = heap::memalloc_heap_count_bytes_no_sampling(py, || {
+            // SAFETY: the GIL is held, and the block is freed with the
+            // domain's allocator that allocated it.
+            unsafe {
+                let block = domain_malloc(self.domain, PROBE_SIZE);
+                allocated = !block.is_null();
+                domain_free(self.domain, block);
+            }
+        });
+        self.disable();
+        !allocated || seen != 0
+    }
+
+    /// Stop tracking the domain, and put the saved allocator back if the
+    /// hooks are on top (dd's per-domain block in `memalloc_stop`).
     ///
-    /// The calling thread holds the GIL. Called by [`memalloc_stop`] only,
-    /// while the hooks are installed.
-    unsafe fn uninstall(&self) {
+    /// Pyroscope deviation: dd puts it back whatever is installed. Below
+    /// another layer, the hooks stay in the chain and pass every call through
+    /// (see the module docs).
+    fn uninstall(&'static self, py: Python<'_>) {
+        self.disable();
+        if !self.chained.get(py) {
+            return;
+        }
+        let current = current_allocator(py, self.domain);
+        if !self.is_hooks(&current) {
+            // Another layer is above them (it saved them and forwards to
+            // them), or took them out: leave the domain alone.
+            return;
+        }
         // Load atomically so we see the fully-written slot published by
-        // start().
+        // start(). Never None: the hooks are only installed after a save.
         if let Some(mut restore) = self.saved_alloc.load() {
-            // SAFETY: `restore` is the allocator the domain had before start().
+            // SAFETY: `restore` is the allocator below the hooks. The hooks
+            // stay valid for calls still in flight: the published slot is
+            // never cleared.
             unsafe { PyMem_SetAllocator(self.domain, &mut restore) };
+            self.chained.set(py, false);
+        }
+    }
+
+    /// Pass every call through (see [`Self::is_tracked`]).
+    fn disable(&self) {
+        self.tracked.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The current allocator of `domain`.
+fn current_allocator(_py: Python<'_>, domain: PyMemAllocatorDomain) -> PyMemAllocatorEx {
+    let mut alloc = NO_ALLOCATOR;
+    // SAFETY: writes a complete allocator into `alloc`.
+    unsafe { PyMem_GetAllocator(domain, &mut alloc) };
+    alloc
+}
+
+/// `PyObject_Malloc` or `PyMem_Malloc`.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL.
+unsafe fn domain_malloc(domain: PyMemAllocatorDomain, size: usize) -> *mut c_void {
+    // SAFETY: the GIL is held.
+    unsafe {
+        match domain {
+            PyMemAllocatorDomain::PYMEM_DOMAIN_MEM => pyo3::ffi::PyMem_Malloc(size),
+            _ => pyo3::ffi::PyObject_Malloc(size),
+        }
+    }
+}
+
+/// `PyObject_Free` or `PyMem_Free`.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL, and `block` is null or was allocated by
+/// [`domain_malloc`] with the same domain.
+unsafe fn domain_free(domain: PyMemAllocatorDomain, block: *mut c_void) {
+    // SAFETY: see above.
+    unsafe {
+        match domain {
+            PyMemAllocatorDomain::PYMEM_DOMAIN_MEM => pyo3::ffi::PyMem_Free(block),
+            _ => pyo3::ffi::PyObject_Free(block),
         }
     }
 }
@@ -187,6 +367,9 @@ impl MemallocContext {
 /// disjoint memory locations, so no data race exists on the struct fields
 /// themselves.
 ///
+/// (Saves only happen while the hooks are out of the chain: see
+/// `MemallocContext::install`.)
+///
 /// The MEM domain has its own buffer and atomic pair, so that each domain's
 /// lifecycle is fully isolated from the other's.
 struct SavedAllocator {
@@ -195,7 +378,8 @@ struct SavedAllocator {
     /// dd's `g_saved_alloc_slot`: the slot the next start() writes.
     slot: GilCell<usize>,
     /// dd's `g_saved_alloc_pub`: the slot the hooks read; null until the
-    /// first start(). stop() leaves it set (see `memalloc_stop`).
+    /// first start(). Never cleared: hooks left in the chain, and calls still
+    /// in flight after a stop, keep forwarding to it.
     published: AtomicPtr<PyMemAllocatorEx>,
 }
 
@@ -222,8 +406,8 @@ impl SavedAllocator {
         }
     }
 
-    /// Write the saved (original) allocator of `domain` into whichever slot is
-    /// NOT currently being read by hooks from the previous cycle, then publish
+    /// Write the saved (original) allocator `alloc` into whichever slot is NOT
+    /// currently being read by hooks from the previous cycle, then publish
     /// the pointer atomically. Because start() and the previous stop() hold
     /// the GIL sequentially, all in-flight hooks from the prior cycle are
     /// already using the *old* slot; writing to the new slot is therefore
@@ -231,21 +415,14 @@ impl SavedAllocator {
     ///
     /// # Safety
     ///
-    /// The calling thread holds the GIL, and this is the only writer: called
-    /// once per start(), before the hooks are installed.
-    unsafe fn save(&self, domain: PyMemAllocatorDomain) {
-        // SAFETY: the GIL is held; the closure only flips the index.
-        let slot = unsafe {
-            self.slot.with(|slot| {
-                let current = *slot;
-                *slot = 1 - current;
-                current
-            })
-        };
+    /// This is the only writer (the token's GIL serializes the callers).
+    unsafe fn save(&self, py: Python<'_>, alloc: PyMemAllocatorEx) {
+        let slot = self.slot.get(py);
+        self.slot.set(py, 1 - slot);
         let saved = self.buf[slot].get();
         // SAFETY: `saved` is valid for writes and not published, so no hook
         // reads it (see above).
-        unsafe { PyMem_GetAllocator(domain, saved) };
+        unsafe { saved.write(alloc) };
         self.published.store(saved, Ordering::Release);
     }
 
@@ -285,8 +462,10 @@ extern "C" fn memalloc_free(ctx: *mut c_void, ptr: *mut c_void) {
     let Some(free) = alloc.free else {
         return;
     };
-    // SAFETY: the OBJ and MEM allocators are called with the GIL held.
-    unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    if memalloc_ctx.is_tracked() {
+        // SAFETY: the OBJ and MEM allocators are called with the GIL held.
+        unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    }
     free(alloc.ctx, ptr);
 }
 
@@ -319,7 +498,7 @@ fn memalloc_alloc(use_calloc: bool, ctx: *mut c_void, nelem: usize, elsize: usiz
         malloc(alloc.ctx, size)
     };
 
-    if !ptr.is_null() {
+    if !ptr.is_null() && memalloc_ctx.is_tracked() {
         // SAFETY: the OBJ and MEM allocators are called with the GIL held.
         unsafe { memalloc_ctx.track(ptr, size) };
     }
@@ -355,7 +534,9 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
     // even for non-RAW domains. We may need to add synchronization here in the
     // future to avoid races between realloc and untrack. (Free-threaded
     // CPython is unsupported here.)
-    //
+    if !memalloc_ctx.is_tracked() {
+        return ptr2;
+    }
     // SAFETY (both branches): the GIL is held.
     if !ptr2.is_null() {
         unsafe {
@@ -428,21 +609,22 @@ pub(crate) fn memalloc_start(
         return Err(PyRuntimeError::new_err("failed to initialize heap tracker"));
     }
 
-    // SAFETY: the GIL is held (the token), and the hooks are not installed
-    // (not enabled).
-    unsafe { GLOBAL_MEMALLOC_CTX.install() };
+    // Pyroscope: both domains are installed before either is tracked, so
+    // that a probe of one counts no allocation of the other.
+    GLOBAL_MEMALLOC_CTX.install(py);
 
     #[cfg(Py_3_12)]
     if enable_mem_domain {
         GLOBAL_MEMALLOC_CTX_MEM.max_nframe.set(py, max_nframe);
-        // SAFETY: as for the OBJ domain above.
-        unsafe { GLOBAL_MEMALLOC_CTX_MEM.install() };
-        MEMALLOC_MEM_INSTALLED.set(py, true);
+        GLOBAL_MEMALLOC_CTX_MEM.install(py);
+        GLOBAL_MEMALLOC_CTX_MEM.enable();
     }
     // MEM-domain hooks are only installed on Python 3.12+ (see the module
     // docs).
     #[cfg(not(Py_3_12))]
     let _ = enable_mem_domain;
+
+    GLOBAL_MEMALLOC_CTX.enable();
 
     MEMALLOC_ENABLED.set(py, true);
 
@@ -452,34 +634,28 @@ pub(crate) fn memalloc_start(
 /// dd's `memalloc_stop`: uninstall the allocator hooks and delete the heap
 /// tracker.
 ///
-/// Pyroscope patch: idempotent (dd raises when it is not started).
+/// Pyroscope patch: idempotent (dd raises when it is not started). Pyroscope
+/// deviation: hooks that are not on top stay in the chain, passing every call
+/// through, and are taken out by a later stop once they are on top again,
+/// also while not started (see the module docs).
 pub(crate) fn memalloc_stop(py: Python<'_>) {
-    if !MEMALLOC_ENABLED.get(py) {
-        return;
-    }
-
     // First, uninstall our wrappers. There may still be calls to our wrapper
     // in progress, if they happened to release the GIL.
     // NB: We're assuming here that this is not called concurrently with
     // iter_events or memalloc_heap. The higher-level collector deals with
     // this.
-    //
-    // SAFETY: the GIL is held (the token), and the hooks are installed
-    // (enabled).
-    unsafe { GLOBAL_MEMALLOC_CTX.uninstall() };
-
+    GLOBAL_MEMALLOC_CTX.uninstall(py);
+    // Pyroscope patch: deliberately leave each domain's published allocator
+    // pointing at the valid saved allocator: hooks still in the chain keep
+    // forwarding to it.
+    // Nulling it would make an in-flight memalloc_free load NULL and
+    // fast-exit without delegating to the underlying free, leaking that
+    // allocation.
     #[cfg(Py_3_12)]
-    if MEMALLOC_MEM_INSTALLED.get(py) {
-        // SAFETY: the GIL is held, and the MEM hooks are installed.
-        unsafe { GLOBAL_MEMALLOC_CTX_MEM.uninstall() };
-        // Pyroscope patch: deliberately leave the MEM domain's published
-        // allocator pointing at the valid saved allocator (mirroring the OBJ
-        // path above, which never nulls it). Once PyMem_SetAllocator has
-        // restored the real MEM allocator, CPython no longer dispatches frees
-        // to our hook, so a stale pointer is harmless. Nulling it here would
-        // make an in-flight memalloc_free load NULL and fast-exit without
-        // delegating to the underlying free, leaking that allocation.
-        MEMALLOC_MEM_INSTALLED.set(py, false);
+    GLOBAL_MEMALLOC_CTX_MEM.uninstall(py);
+
+    if !MEMALLOC_ENABLED.get(py) {
+        return;
     }
 
     heap::memalloc_heap_tracker_deinit_no_cpython(py);
@@ -505,9 +681,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pyo3::ffi;
-    use pyo3::types::{PyModule, PyTuple};
+    use pyo3::types::{PyBytes, PyModule, PyTuple};
 
-    use super::super::cpython_tests::{Frame, Sample, lock, take_samples, truncated};
+    use super::super::cpython_tests::{
+        Frame, Sample, in_child_process, lock, take_samples, truncated,
+    };
     use super::*;
 
     const OBJ: PyMemAllocatorDomain = PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ;
@@ -540,6 +718,35 @@ mod tests {
     /// The hooks, as installed on the domain of `memalloc_ctx`.
     fn hooks(memalloc_ctx: &'static MemallocContext) -> Allocator {
         comparable(memalloc_ctx.hooks())
+    }
+
+    /// The allocators of the OBJ and MEM domains while the hooks are on top
+    /// of both (from Python 3.12; before, MEM keeps `original`).
+    fn hooked(original: (Allocator, Allocator)) -> (Allocator, Allocator) {
+        let mem = if cfg!(Py_3_12) {
+            mem_hooks()
+        } else {
+            original.1
+        };
+        (hooks(&GLOBAL_MEMALLOC_CTX), mem)
+    }
+
+    /// The MEM-domain hooks (only installed from Python 3.12).
+    fn mem_hooks() -> Allocator {
+        #[cfg(Py_3_12)]
+        return hooks(&GLOBAL_MEMALLOC_CTX_MEM);
+        #[cfg(not(Py_3_12))]
+        unreachable!("no MEM-domain hooks before Python 3.12");
+    }
+
+    /// The allocators the hooks forward to (MEM's only from Python 3.12;
+    /// `None` before the first start).
+    fn saved_allocators() -> (Option<Allocator>, Option<Allocator>) {
+        #[cfg(Py_3_12)]
+        let mem = GLOBAL_MEMALLOC_CTX_MEM.saved_alloc.load().map(comparable);
+        #[cfg(not(Py_3_12))]
+        let mem = None;
+        (GLOBAL_MEMALLOC_CTX.saved_alloc.load().map(comparable), mem)
     }
 
     fn assert_error<E: pyo3::PyTypeInfo>(py: Python<'_>, result: PyResult<()>, message: &str) {
@@ -718,7 +925,7 @@ def track_site(size):
 
         /// Puts `fake_*` on the OBJ domain, so the hooks save and forward to
         /// it.
-        fn with_fake_obj_allocator(_py: Python<'_>) -> Self {
+        fn with_fake_obj_allocator(py: Python<'_>) -> Self {
             let mut fake = PyMemAllocatorEx {
                 ctx: ptr::null_mut(),
                 malloc: Some(fake_malloc),
@@ -726,10 +933,10 @@ def track_site(size):
                 realloc: Some(fake_realloc),
                 free: Some(fake_free),
             };
-            // SAFETY: the GIL is held. fake_* forward everything else to the
-            // allocator saved first.
+            // SAFETY: the GIL is held, and nothing reads REAL_OBJ yet.
+            // fake_* forward everything else to the allocator saved first.
             unsafe {
-                REAL_OBJ.save(OBJ);
+                REAL_OBJ.save(py, current_allocator(py, OBJ));
                 PyMem_SetAllocator(OBJ, &mut fake);
             }
             Self { fake_obj: true }
@@ -917,6 +1124,207 @@ def track_site(size):
             call("obj_free_site", &[]);
             call("mem_free_site", &[]);
             assert_eq!(site_samples(), []);
+        });
+    }
+
+    /// One allocation and free through each domain's call sites. Returns the
+    /// samples they leave: [`tracked`] while the profiler tracks the domains.
+    fn alloc_and_free(module: &Bound<'_, PyModule>) -> Vec<Sample> {
+        call(module, "obj_malloc_site", &[1000]);
+        call(module, "obj_free_site", &[]);
+        call(module, "mem_malloc_site", &[2000]);
+        call(module, "mem_free_site", &[]);
+        site_samples()
+    }
+
+    /// The samples of [`alloc_and_free`] while the profiler tracks, with a
+    /// sample size of 0 (the MEM domain is hooked from Python 3.12).
+    fn tracked() -> Vec<Sample> {
+        let mut samples = vec![(vec![site("obj_malloc_site", 2)], vec![1, 1000, 0, 0])];
+        if cfg!(Py_3_12) {
+            samples.push((vec![site("mem_malloc_site", 10)], vec![1, 2000, 0, 0]));
+        }
+        samples.sort();
+        samples
+    }
+
+    /// The allocators that [`saved_allocators`] returns once the hooks are
+    /// installed over `below`.
+    fn saved_over(below: (Allocator, Allocator)) -> (Option<Allocator>, Option<Allocator>) {
+        (Some(below.0), cfg!(Py_3_12).then_some(below.1))
+    }
+
+    /// Whether tracemalloc traces new allocations of the OBJ domain: its
+    /// traced memory grows by small blocks that are kept meanwhile. (Small:
+    /// pymalloc serves them without the RAW domain, which tracemalloc hooks
+    /// too.)
+    fn tracemalloc_traces(py: Python<'_>) -> bool {
+        let traced = || -> usize {
+            let memory = py.import("tracemalloc").unwrap();
+            let memory = memory.call_method0("get_traced_memory").unwrap();
+            memory.get_item(0).unwrap().extract().unwrap()
+        };
+        let before = traced();
+        let blocks: Vec<_> = (0..1000).map(|_| PyBytes::new(py, &[0; 64])).collect();
+        let traces = traced() >= before + 64 * blocks.len();
+        drop(blocks);
+        traces
+    }
+
+    /// Pyroscope deviation ("Other allocator layers" in the module docs):
+    /// tracemalloc started after the profiler, and both stopped and started
+    /// again in every order. dd's stop removed tracemalloc's hooks with its
+    /// own; once tracemalloc stopped, which put the stopped hooks back, dd's
+    /// next start saved the hooks themselves as the allocator to forward to,
+    /// and the free hook looped forever (the restart hang). Runs in a child
+    /// process: a regression hangs, and tracemalloc wraps the allocators that
+    /// the other tests compare.
+    #[test]
+    fn tracemalloc_started_after_the_profiler_keeps_both_layers() {
+        if !in_child_process(
+            "memory::alloc::tests::tracemalloc_started_after_the_profiler_keeps_both_layers",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let tracemalloc = |method: &str| {
+                let module = py.import("tracemalloc").unwrap();
+                module.call_method0(method).unwrap();
+            };
+            let _cleanup = Cleanup::new();
+            let original = allocators();
+            let hooked = hooked(original);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), tracked());
+
+            // tracemalloc above the hooks: both see every allocation.
+            tracemalloc("start");
+            let traced = allocators();
+            assert_ne!(traced.0, hooked.0);
+            assert_ne!(traced.1, hooked.1);
+            assert_eq!(alloc_and_free(&module), tracked());
+            assert!(tracemalloc_traces(py));
+
+            // Stopped below tracemalloc, the hooks stay in its chain and pass
+            // every call through, and tracemalloc keeps tracing. (dd put back
+            // `original`, which also took tracemalloc out.) Another stop
+            // changes nothing.
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+            assert_eq!(alloc_and_free(&module), []);
+            assert!(tracemalloc_traces(py));
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+
+            // Started again, they track where they are.
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), traced);
+            assert_eq!(saved_allocators(), saved_over(original));
+            assert_eq!(alloc_and_free(&module), tracked());
+
+            // tracemalloc's stop puts back the hooks, which keep tracking,
+            // and the profiler's stop then puts back the original.
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+
+            // The restart hang: tracemalloc stopped after the profiler puts
+            // back the stopped hooks, which pass every call through...
+            memalloc_start(py, 128, 0, true).unwrap();
+            tracemalloc("start");
+            memalloc_stop(py);
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), []);
+            // ...until a start reuses them, forwarding to the original.
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked);
+            assert_eq!(saved_allocators(), saved_over(original));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+
+            // Or until a stop, also while stopped, takes them out.
+            memalloc_start(py, 128, 0, true).unwrap();
+            tracemalloc("start");
+            memalloc_stop(py);
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+        });
+    }
+
+    /// Pyroscope deviation ("Other allocator layers" in the module docs):
+    /// tracemalloc started first, here by `PYTHONTRACEMALLOC=1`. The hooks
+    /// save and put back its allocators as dd's do; but when tracemalloc
+    /// stops while the profiler runs, it puts back the allocators it saved,
+    /// which takes the hooks out of the chain. dd's stop (or its atexit stop,
+    /// at a normal exit) then put back tracemalloc's stopped hooks, and the
+    /// next allocation crashed on Python 3.11 and 3.12. Runs in a child
+    /// process, with tracemalloc on from the start.
+    #[test]
+    fn tracemalloc_stopped_below_the_profiler_takes_the_hooks_out() {
+        if !in_child_process(
+            "memory::alloc::tests::tracemalloc_stopped_below_the_profiler_takes_the_hooks_out",
+            &[("PYTHONTRACEMALLOC", "1")],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let tracemalloc = py.import("tracemalloc").unwrap();
+            let is_tracing = tracemalloc.call_method0("is_tracing").unwrap();
+            assert!(is_tracing.extract::<bool>().unwrap());
+            let _cleanup = Cleanup::new();
+            let traced = allocators();
+
+            // Above tracemalloc, with a stop and a start.
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            assert_eq!(allocators(), hooked(traced));
+            assert_eq!(saved_allocators(), saved_over(traced));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked(traced));
+            assert_eq!(saved_allocators(), saved_over(traced));
+
+            // tracemalloc's stop takes the hooks out, and the profiler's
+            // stop leaves its allocators alone. Allocations still work.
+            tracemalloc.call_method0("stop").unwrap();
+            let untraced = allocators();
+            assert_ne!(untraced.0, traced.0);
+            assert_ne!(untraced.0, hooked(traced).0);
+            assert_eq!(alloc_and_free(&module), []);
+            memalloc_stop(py);
+            assert_eq!(allocators(), untraced);
+            py.run(
+                c"blocks = [bytes(n) for n in range(2000)]\ndel blocks",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(alloc_and_free(&module), []);
+
+            // Started again, the probe finds the hooks out of the chain:
+            // they are installed over the allocators that are there now.
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked(untraced));
+            assert_eq!(saved_allocators(), saved_over(untraced));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), untraced);
         });
     }
 

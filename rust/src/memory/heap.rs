@@ -271,6 +271,30 @@ impl HeapTracker {
         self.reset_sampling_state_no_cpython();
     }
 
+    /// Pyroscope: stop sampling and count the allocated bytes from 0, until
+    /// [`HeapTracker::resume_sampling_no_cpython`]. Returns the sampling state
+    /// to resume with.
+    fn suspend_sampling_no_cpython(&mut self) -> SamplingState {
+        let state = SamplingState {
+            allocated_memory: self.allocated_memory,
+            current_sample_size: self.current_sample_size,
+        };
+        self.allocated_memory = 0;
+        // allocated_memory, which counts from 0, cannot reach it.
+        self.current_sample_size = u64::MAX;
+        state
+    }
+
+    /// Pyroscope: put back the sampling state that
+    /// [`HeapTracker::suspend_sampling_no_cpython`] returned. Returns the
+    /// bytes counted since then.
+    fn resume_sampling_no_cpython(&mut self, state: SamplingState) -> u64 {
+        let counted = self.allocated_memory;
+        self.allocated_memory = state.allocated_memory;
+        self.current_sample_size = state.current_sample_size;
+        counted
+    }
+
     fn next_sample_size_no_cpython(&mut self, sample_size: u32) -> u32 {
         next_sample_size_no_cpython(&mut self.rng, sample_size)
     }
@@ -288,6 +312,12 @@ impl HeapTracker {
     fn tracked(&self, ptr: usize) -> Option<&Traceback> {
         self.allocs_m.get(&ptr).map(|tb| &**tb)
     }
+}
+
+/// The sampling state that [`HeapTracker::suspend_sampling_no_cpython`] saves.
+struct SamplingState {
+    allocated_memory: u64,
+    current_sample_size: u64,
 }
 
 /// dd's `heap_tracker_t::next_sample_size_no_cpython`.
@@ -426,6 +456,30 @@ pub(crate) fn memalloc_heap_no_cpython(_py: Python<'_>) {
                 tracker.export_heap_no_cpython();
             }
         });
+    }
+}
+
+/// Pyroscope: runs `probe` with sampling suspended, and returns the bytes that
+/// the allocator hooks counted meanwhile (0 without a tracker). The sampling
+/// state is put back afterwards, so the probe changes no sample. Used by
+/// `super::alloc` to find out whether allocations still reach the hooks.
+pub(crate) fn memalloc_heap_count_bytes_no_sampling(_py: Python<'_>, probe: impl FnOnce()) -> u64 {
+    // SAFETY (both sections): the token proves that the GIL is held, and the
+    // closures only swap the sampling state. The probe runs between them,
+    // without a reference into the tracker.
+    let suspended = unsafe {
+        HEAP_TRACKER.with(|instance| Some(instance.as_mut()?.suspend_sampling_no_cpython()))
+    };
+    probe();
+    let Some(state) = suspended else {
+        return 0;
+    };
+    unsafe {
+        HEAP_TRACKER.with(|instance| {
+            instance
+                .as_mut()
+                .map_or(0, |tracker| tracker.resume_sampling_no_cpython(state))
+        })
     }
 }
 
@@ -769,6 +823,28 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert_eq!(tracker.allocated_memory, 0);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
+    fn suspended_sampling_counts_bytes_and_resumes_where_it_was() {
+        let targets = reference_targets(1024);
+        let mut tracker = HeapTracker::new(1024);
+        assert_eq!(tracker.should_sample_no_cpython(10), None);
+        let state = tracker.suspend_sampling_no_cpython();
+        // Nothing is sampled, however much is allocated; the bytes count from
+        // 0.
+        assert_eq!(tracker.should_sample_no_cpython(usize::MAX >> 1), None);
+        assert_eq!(tracker.should_sample_no_cpython(64), None);
+        assert_eq!(
+            tracker.resume_sampling_no_cpython(state),
+            (usize::MAX >> 1) as u64 + 64
+        );
+        // The target and the bytes before the suspension are back: 10 + 67
+        // reaches the first target, 77.
+        assert_eq!(targets[0], 77);
+        assert_eq!(tracker.should_sample_no_cpython(66), None);
+        assert_eq!(tracker.should_sample_no_cpython(1), Some(77));
     }
 
     #[test]
