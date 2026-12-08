@@ -85,6 +85,12 @@ fn read_signed_varint(table: &[u8], i: &mut usize) -> i32 {
 /// `lasti` (a frame that has not started yet) resolves to `firstlineno`. An entry
 /// without location info keeps the previous line, and a `lasti` past the table
 /// gets the last line.
+///
+/// Not inlined into the frame walk, where GCC inlines dd's: inlined, the
+/// walk and the parser executed about 2% more instructions per frame
+/// (callgrind, CPython 3.13), and whether the inliner did it depended on
+/// unrelated code.
+#[inline(never)]
 pub(crate) fn parse_linetable(table: &[u8], lasti: i32, firstlineno: i32) -> i32 {
     if lasti < 0 {
         return firstlineno;

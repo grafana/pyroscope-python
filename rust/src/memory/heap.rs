@@ -70,9 +70,10 @@
 //! release), `_invokes_cpython` functions may. Here the `_no_cpython` work runs
 //! inside [`GilCell::with`] critical sections, and nothing that may call into
 //! CPython runs while a reference into the tracker exists:
-//! [`memalloc_heap_track_invokes_cpython`] takes the tracker in three short
-//! sections and collects the traceback (and on 3.11 disables the GC) between
-//! them, looking the instance up again afterwards, where dd re-checks
+//! [`memalloc_heap_track_invokes_cpython`] (with its sampled path,
+//! [`memalloc_heap_track_sampled_invokes_cpython`]) takes the tracker in three
+//! short sections and collects the traceback (and on 3.11 disables the GC)
+//! between them, looking the instance up again afterwards, where dd re-checks
 //! `instance`. Traceback collection reads frames directly and exporting only
 //! takes the Rust string table and profile builder locks; Rust allocates with
 //! libc `malloc`, which does not call the hooks.
@@ -176,6 +177,10 @@ impl HeapTracker {
 
     /// Remove an allocation at the given address, if we are tracking it. The
     /// traceback goes back to the pool.
+    ///
+    /// Inlined into the allocator hooks (see
+    /// [`memalloc_heap_untrack_no_cpython`]).
+    #[inline(always)]
     pub(crate) fn untrack_no_cpython(&mut self, ptr: usize) {
         if let Some(tb) = self.allocs_m.remove(&ptr) {
             self.pool_put_no_cpython(tb);
@@ -185,6 +190,10 @@ impl HeapTracker {
     /// Decide whether we should sample an allocation of the given size.
     /// Returns the bytes allocated since the last sample, including this
     /// allocation (dd's `allocated_memory_val` out-parameter), if we should.
+    ///
+    /// Inlined into the allocator hooks (see
+    /// [`memalloc_heap_track_invokes_cpython`]).
+    #[inline(always)]
     pub(crate) fn should_sample_no_cpython(&mut self, size: usize) -> Option<u64> {
         self.allocated_memory = self.allocated_memory.wrapping_add(size as u64);
         let allocated_memory_val = self.allocated_memory;
@@ -256,6 +265,10 @@ impl HeapTracker {
     /// dd's `pool_put_no_cpython`: clear buffers before returning to the pool
     /// to prevent memory leaks, and keep the traceback if the pool has room.
     /// If the pool is full, the traceback is dropped.
+    ///
+    /// Out of line: [`HeapTracker::untrack_no_cpython`], which calls it for a
+    /// tracked block, is inlined into the free hooks.
+    #[inline(never)]
     pub(crate) fn pool_put_no_cpython(&mut self, mut tb: Box<Traceback>) {
         tb.sample.clear();
         if self.pool.len() < POOL_CAPACITY {
@@ -325,6 +338,11 @@ impl HeapTracker {
 
     /// Called after each sample, and on a cap drop and from `postfork_child`,
     /// to reset the sampling state.
+    ///
+    /// Out of line: [`HeapTracker::should_sample_no_cpython`], which calls it
+    /// on a cap drop, is inlined into the allocator hooks, and the draw is not
+    /// needed there otherwise.
+    #[inline(never)]
     fn reset_sampling_state_no_cpython(&mut self) {
         self.allocated_memory = 0;
         // sample_size came from a u32.
@@ -548,10 +566,15 @@ pub(crate) fn memalloc_heap_is_tracked(_py: Python<'_>, ptr: *mut c_void) -> boo
 /// dd's `memalloc_heap_untrack_no_cpython`: stop tracking the allocation at
 /// `ptr`, if it is tracked.
 ///
+/// Pyroscope deviation: inlined into the allocator hooks, down to the map
+/// lookup, which misses for nearly every free; returning a tracked block's
+/// traceback to the pool stays out of line.
+///
 /// # Safety
 ///
 /// The calling thread holds the profiled GIL (see the module docs of
 /// [`super::alloc`]).
+#[inline(always)]
 pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
     // SAFETY: the caller holds the GIL; untrack_no_cpython makes no CPython
     // call.
@@ -567,25 +590,63 @@ pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
 /// dd's `memalloc_heap_track_invokes_cpython`: track a memory allocation in
 /// the heap profiler: sample it or not.
 ///
+/// Pyroscope deviation: dd's function is split in two. This part, which only
+/// decides whether to sample, is inlined into the allocator hooks; the
+/// sampled path continues in [`memalloc_heap_track_sampled_invokes_cpython`],
+/// out of line, so that an allocation that is not sampled (nearly all of them)
+/// does not pay for its prologue and epilogue.
+///
 /// # Safety
 ///
 /// The calling thread holds the profiled GIL (see the module docs of
 /// [`super::alloc`]), and no reference into GIL-protected state of the memory
 /// profiler is alive (this may collect a traceback).
+#[inline(always)]
 pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
     max_nframe: u16,
     ptr: *mut c_void,
     size: usize,
     domain: PyMemAllocatorDomain,
 ) {
-    // SAFETY (every HEAP_TRACKER.with below): the allocator hooks hold the
-    // GIL, and each closure only does _no_cpython work; nothing that may call
-    // into CPython runs while one of them holds the tracker.
+    // SAFETY: the allocator hooks hold the GIL, and the closure only does
+    // _no_cpython work.
     let Some(allocated_memory_val) = (unsafe {
         HEAP_TRACKER.with(|instance| instance.as_mut()?.should_sample_no_cpython(size))
     }) else {
         return;
     };
+
+    // SAFETY: the caller's contract; the tracker is not borrowed.
+    unsafe {
+        memalloc_heap_track_sampled_invokes_cpython(
+            max_nframe,
+            ptr,
+            size,
+            domain,
+            allocated_memory_val,
+        );
+    }
+}
+
+/// The sampled path of dd's `memalloc_heap_track_invokes_cpython` (see
+/// [`memalloc_heap_track_invokes_cpython`]): `allocated_memory_val` is the
+/// weight that `should_sample_no_cpython` returned.
+///
+/// # Safety
+///
+/// As for [`memalloc_heap_track_invokes_cpython`].
+#[cold]
+#[inline(never)]
+unsafe fn memalloc_heap_track_sampled_invokes_cpython(
+    max_nframe: u16,
+    ptr: *mut c_void,
+    size: usize,
+    domain: PyMemAllocatorDomain,
+    allocated_memory_val: u64,
+) {
+    // SAFETY (every HEAP_TRACKER.with below): the allocator hooks hold the
+    // GIL, and each closure only does _no_cpython work; nothing that may call
+    // into CPython runs while one of them holds the tracker.
 
     // Pyroscope: skip the sample without an attached thread state. From
     // Python 3.12 the hooks already pass such a thread through (see

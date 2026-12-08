@@ -116,9 +116,9 @@
 //! versions run the GC inline during allocation, which can use-after-free
 //! through the MEM realloc path (dd's PROF-11496, PR #14550). The OBJ hook
 //! works around this by disabling the GC while it collects a traceback (see
-//! [`heap::memalloc_heap_track_invokes_cpython`]); dd left extending that to
-//! the MEM domain to a follow-up. On Python 3.11, `enable_mem_domain` has no
-//! effect.
+//! `heap::memalloc_heap_track_sampled_invokes_cpython`); dd left extending
+//! that to the MEM domain to a follow-up. On Python 3.11, `enable_mem_domain`
+//! has no effect.
 //!
 //! dd keeps separate copies of the hook functions for the MEM domain
 //! (`memalloc_*_mem`), reading a separate saved-allocator buffer and atomic,
@@ -271,11 +271,13 @@ impl MemallocContext {
     }
 
     /// Track an allocation of `size` bytes at `ptr`, which the saved allocator
-    /// just returned, in the heap tracker.
+    /// just returned, in the heap tracker. Inlined into the hooks, with the
+    /// heap tracker's check whether to sample.
     ///
     /// # Safety
     ///
     /// The calling thread holds the profiled GIL: [`Self::tracks_calling_thread`].
+    #[inline(always)]
     unsafe fn track(&self, ptr: *mut c_void, size: usize) {
         // SAFETY: the GIL is held; the closure only copies the value.
         let max_nframe = unsafe { self.max_nframe.with(|max_nframe| *max_nframe) };
@@ -633,6 +635,19 @@ fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
         reentrant::abort_free_reentry();
     }
 
+    // Pyroscope deviation: the block is untracked before the saved allocator
+    // is loaded, where dd untracks it between the load and the free, so that
+    // fewer values are live across the calls of the tracking check and the
+    // untrack. That changes nothing: while the domain is tracked, a complete
+    // saved allocator is published (start publishes it before it tracks), so
+    // the guards below never return early after an untrack.
+    if memalloc_ctx.tracks_calling_thread() {
+        // SAFETY: the calling thread holds the profiled GIL.
+        unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    } else {
+        note_untracked_free(memalloc_ctx);
+    }
+
     // Load atomically so we see a consistent slot written by start() even if
     // a concurrent restart is in progress. A NULL guard matches alloc and
     // realloc: leaking is safer than crashing through a torn pointer.
@@ -642,12 +657,6 @@ fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
     let Some(free) = alloc.free else {
         return;
     };
-    if memalloc_ctx.tracks_calling_thread() {
-        // SAFETY: the calling thread holds the profiled GIL.
-        unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
-    } else {
-        note_untracked_free(memalloc_ctx);
-    }
     free(alloc.ctx, ptr);
 }
 
@@ -1734,10 +1743,10 @@ for _ in range(20000):
     /// From Python 3.12, the hooks of a thread without a thread state pass
     /// the call through without touching the profiler's state (the hooks of
     /// 3.11 only skip the sample, see
-    /// `heap::memalloc_heap_track_invokes_cpython`). Such a call breaks the
-    /// contract of the OBJ domain; CPython's own allocator would crash
-    /// without a thread state, so `fake_*` serve this one from libc. Runs in
-    /// a child process: a regression crashes.
+    /// `heap::memalloc_heap_track_sampled_invokes_cpython`). Such a call
+    /// breaks the contract of the OBJ domain; CPython's own allocator would
+    /// crash without a thread state, so `fake_*` serve this one from libc.
+    /// Runs in a child process: a regression crashes.
     #[cfg(Py_3_12)]
     #[test]
     fn hooks_pass_through_threads_without_a_thread_state() {

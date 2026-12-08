@@ -242,7 +242,7 @@ pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
 /// and pushes a `<no thread state>` frame if it is NULL, which cannot happen
 /// (`PyThreadState_Get` fails fatally then, and on 3.11 dd's caller already
 /// dereferenced it to disable the GC). The heap tracker skips the sample
-/// instead (see `heap::memalloc_heap_track_invokes_cpython`).
+/// instead (see `heap::memalloc_heap_track_sampled_invokes_cpython`).
 ///
 /// # Safety
 ///
