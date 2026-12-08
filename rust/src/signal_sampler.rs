@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::encode::pprof::{StringTable, ffi::FFIFrame};
+use crate::encode::pprof::{InternedFrame, StringTable};
 use ringbuffer::PopError;
 use timer::Timer;
 use timer::{Mode, SignalHandler};
@@ -147,7 +147,11 @@ impl SignalHandlerSession {
 
     /// Resolves a bounded batch of recorded stacks, each innermost frame first.
     /// Returning even while producers are busy lets the sampling thread upload and stop.
-    pub fn drain(&mut self, strings: &mut StringTable, mut sample: impl FnMut(&[FFIFrame], usize)) {
+    pub fn drain(
+        &mut self,
+        strings: &mut StringTable,
+        mut sample: impl FnMut(&[InternedFrame], usize),
+    ) {
         let Some(mut consumer) = unwind::consumer() else {
             return;
         };

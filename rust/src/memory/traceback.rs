@@ -19,7 +19,7 @@ use pyo3::ffi::PyMemAllocatorDomain;
 
 use super::frame;
 use crate::encode::interner;
-use crate::encode::pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
+use crate::encode::pprof::{InternedFrame, StringID};
 
 /// The maximum number of frames we can collect for a traceback.
 /// Limited by the backend's maximum accepted frame count.
@@ -34,8 +34,16 @@ const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 /// The maximum number of traceback samples we can store in the heap profiler.
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
-const fn zero_values() -> FFISampleValues {
-    FFISampleValues {
+/// The values of one sampled allocation, as `Pyroscope::Sample` held them.
+pub(crate) struct SampleValues {
+    pub(crate) alloc_space: usize,
+    pub(crate) alloc_count: usize,
+    pub(crate) heap_space: usize,
+    pub(crate) heap_count: usize,
+}
+
+const fn zero_values() -> SampleValues {
+    SampleValues {
         alloc_space: 0,
         alloc_count: 0,
         heap_space: 0,
@@ -46,9 +54,9 @@ const fn zero_values() -> FFISampleValues {
 /// Pyroscope's `Pyroscope::Sample`: interned frames, innermost first, and the
 /// values of one sampled allocation.
 pub(crate) struct Sample {
-    frames: Vec<FFIFrame>,
+    frames: Vec<InternedFrame>,
     max_nframes: usize,
-    values: FFISampleValues,
+    values: SampleValues,
     truncated: bool,
 }
 
@@ -64,13 +72,8 @@ impl Sample {
         }
     }
 
-    fn push_frame_impl(
-        &mut self,
-        function_name: FFIInternedString,
-        file_name: FFIInternedString,
-        line: i32,
-    ) {
-        self.frames.push(FFIFrame {
+    fn push_frame_impl(&mut self, function_name: StringID, file_name: StringID, line: i32) {
+        self.frames.push(InternedFrame {
             function_name,
             file_name,
             line,
@@ -118,11 +121,10 @@ impl Sample {
         if self.truncated {
             const MARKER: &str = "<truncated>";
             let id = interner::intern(MARKER);
-            let file_name = FFIInternedString { index: id.index };
-            self.push_frame_impl(id, file_name, 0);
+            self.push_frame_impl(id, id, 0);
             self.truncated = false;
         }
-        // pyroscope_push_sample, which Pyroscope.h called, drops empty stacks.
+        // pyroscope_push_sample, which Pyroscope.h called, dropped empty stacks.
         if self.frames.is_empty() {
             return;
         }
@@ -136,12 +138,12 @@ impl Sample {
     }
 
     #[cfg(test)]
-    pub(crate) fn frames(&self) -> &[FFIFrame] {
+    pub(crate) fn frames(&self) -> &[InternedFrame] {
         &self.frames
     }
 
     #[cfg(test)]
-    pub(crate) fn values(&self) -> &FFISampleValues {
+    pub(crate) fn values(&self) -> &SampleValues {
         &self.values
     }
 

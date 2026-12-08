@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use pyroscope_pprof::{StringTable, ffi::FFIFrame};
+use pyroscope_pprof::{InternedFrame, StringTable};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
 
 mod lines;
@@ -72,7 +72,7 @@ impl Types for PYO3Types {
 
 pub struct Resolver<T: Types> {
     lines: Lines,
-    frames: Vec<FFIFrame>,
+    frames: Vec<InternedFrame>,
     // Allocate bounded decoding storage once, before sampling. Re-reading Python memory
     // on every resolution avoids caching identities of freed or reused objects.
     string_bytes: Vec<u8>,
@@ -97,7 +97,7 @@ impl<T: Types> Resolver<T> {
         frames: &[Frame],
         count: usize,
         strings: &mut StringTable,
-    ) -> Result<&[FFIFrame], Error> {
+    ) -> Result<&[InternedFrame], Error> {
         self.frames.clear();
         let result = (|| {
             if frames.len() > MAX_FRAMES {
@@ -121,9 +121,9 @@ impl<T: Types> Resolver<T> {
                     LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
                     -1
                 });
-                self.frames.push(FFIFrame {
-                    function_name: (&name).into(),
-                    file_name: (&filename).into(),
+                self.frames.push(InternedFrame {
+                    function_name: name,
+                    file_name: filename,
                     line,
                 });
             }

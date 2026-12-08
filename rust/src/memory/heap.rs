@@ -584,9 +584,8 @@ pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
 #[cfg(test)]
 mod tests {
     use super::super::sampling_reference::{ALLOC_COUNT, HEAP_COUNT, NEXT_SAMPLE_SIZE};
-    use super::super::traceback::alloc_count;
+    use super::super::traceback::{SampleValues, alloc_count};
     use super::*;
-    use crate::encode::pprof::ffi::FFISampleValues;
 
     /// A traceback without frames (max_nframe 0 walks nothing, so no
     /// interpreter is needed) whose heap values identify it.
@@ -602,7 +601,7 @@ mod tests {
     }
 
     fn values(tb: &Traceback) -> (usize, usize, usize, usize) {
-        let FFISampleValues {
+        let SampleValues {
             alloc_space,
             alloc_count,
             heap_space,

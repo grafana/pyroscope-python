@@ -20,9 +20,10 @@ mod reentrant;
 mod sampling_reference;
 mod traceback;
 
-use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
+use crate::encode::pprof::InternedFrame;
 use crate::utils::TimeRange;
 use pyo3::prelude::*;
+use traceback::SampleValues;
 
 #[derive(Clone)]
 pub struct Config {
@@ -58,7 +59,7 @@ pub fn postfork_child(_py: Python<'_>) {
     implementation::postfork_child();
 }
 
-pub fn push_sample(frames: &[FFIFrame], values: &FFISampleValues) {
+fn push_sample(frames: &[InternedFrame], values: &SampleValues) {
     implementation::push_sample(frames, values);
 }
 
@@ -67,8 +68,8 @@ pub fn dump_pprof(heap_sample_size: u64, time_range: &TimeRange) -> Option<Vec<u
 }
 
 mod implementation {
-    use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
-    use crate::encode::pprof::{MemoryProfile, PProfBuilder};
+    use super::traceback::SampleValues;
+    use crate::encode::pprof::{FunctionMirror, InternedFrame, MemoryProfile, PProfBuilder};
     use crate::forksafety::LeakableMutex;
     use crate::utils::TimeRange;
     use prost::Message;
@@ -77,9 +78,27 @@ mod implementation {
 
     static PROFILE_BUILDER: LeakableMutex<PProfBuilder<MemoryProfile>> = LeakableMutex::new();
 
-    pub fn push_sample(frames: &[FFIFrame], values: &FFISampleValues) {
+    pub fn push_sample(frames: &[InternedFrame], values: &SampleValues) {
         if let Ok(mut pb) = PROFILE_BUILDER.mutex().lock() {
-            pb.add_ffi_sample(frames, values);
+            pb.add_sample(
+                frames.iter().map(|frame| {
+                    (
+                        FunctionMirror {
+                            name: frame.function_name,
+                            filename: frame.file_name,
+                        },
+                        i64::from(frame.line),
+                    )
+                }),
+                // In the order of MemoryProfile's sample types: alloc_objects,
+                // alloc_space, inuse_objects, inuse_space.
+                [
+                    values.alloc_count as i64,
+                    values.alloc_space as i64,
+                    values.heap_count as i64,
+                    values.heap_space as i64,
+                ],
+            );
         }
     }
 

@@ -1,4 +1,3 @@
-mod ffi;
 mod memory;
 mod pyspy_backend;
 mod signal_backend;
