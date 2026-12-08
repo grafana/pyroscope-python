@@ -397,15 +397,6 @@ impl StringTable {
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_get(&self, id: StringID) -> &str {
-        self.set
-            .iter()
-            .find(|it| it.0.index.index == id.index)
-            .map(|it| it.0.str.as_str())
-            .unwrap_or("NOT FOUND WTF")
-    }
-
     pub fn memory_size_bytes(&self) -> usize {
         let mut sz: usize = self.set.allocation_size();
         for x in self.set.keys() {

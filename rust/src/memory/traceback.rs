@@ -1,8 +1,9 @@
 //! Traceback collection for sampled allocations.
 //!
-//! Port of dd's `_memalloc_tb.{h,cpp}` (`traceback_t`) together with Pyroscope's
-//! `Pyroscope.h` (`Pyroscope::Sample`), the adapter that stored dd's samples and
-//! exported them to the Rust profile builder instead of Datadog's `Sample`.
+//! Port of dd's `_memalloc_tb.{h,cpp}` (`traceback_t`) together with
+//! `pyroscope/Pyroscope.h` of the grafana/dd-trace-py fork (`Pyroscope::Sample`),
+//! which takes the place of Datadog's `Sample`: it holds a sample's frames and
+//! values and exports them to Pyroscope's memory profile.
 //!
 //! A [`Traceback`] is created (or reused from the heap tracker's pool) for every
 //! sampled allocation, inside the allocator hook. It walks the current thread's
