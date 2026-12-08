@@ -11,26 +11,21 @@
 #include <stdlib.h>
 
 /*
+ The maximum heap sample size (dd: `UINT32_MAX`). dd's comment says it is
+ the maximum value a `heap_tracker_t.allocated_memory` can store; that
+ counter is 64 bits wide now, the bound is the 32-bit sampling target.
+ */
+#define MAX_HEAP_SAMPLE_SIZE UINT32_MAX
+
+/*
  The maximum number of frames we can collect for a traceback.
  Limited by the backend's maximum accepted frame count.
  */
 #define TRACEBACK_MAX_NFRAME 600
 
-/*
- The maximum number of traceback samples we can store in the heap profiler
- (dd: `UINT16_MAX`, spelled out for cbindgen).
- */
-#define TRACEBACK_ARRAY_MAX_COUNT 65535
-
 typedef enum {
   PprofBuilderType_Memory,
 } PprofBuilderType;
-
-/*
- dd's `traceback_t`. Its `birth_ns` is not kept: Pyroscope exports no
- object ages.
- */
-typedef struct Traceback Traceback;
 
 typedef struct {
   uint32_t index;
@@ -64,71 +59,41 @@ void pyroscope_push_sample(PprofBuilderType builder_type,
                            const FFISampleValues *values);
 
 /*
+ Create the heap tracker, unless it exists. Returns whether it did.
+ Unsafe: needs the GIL.
+ */
+bool memalloc_heap_tracker_init_no_cpython(uint32_t sample_size);
+
+/*
+ Delete the heap tracker, if any. Unsafe: needs the GIL.
+ */
+void memalloc_heap_tracker_deinit_no_cpython(void);
+
+/*
+ Export the live heap samples. Unsafe: needs the GIL.
+ */
+void memalloc_heap_no_cpython(void);
+
+/*
+ Stop tracking the allocation at `ptr`, if it is tracked. Unsafe: needs
+ the GIL.
+ */
+void memalloc_heap_untrack_no_cpython(void *ptr);
+
+/*
+ Track a memory allocation in the heap profiler: sample it or not.
+ Unsafe: needs the GIL.
+ */
+void memalloc_heap_track_invokes_cpython(uint16_t max_nframe,
+                                         void *ptr,
+                                         uintptr_t size,
+                                         PyMemAllocatorDomain domain);
+
+/*
  Whether the allocator hook flag is set on the calling thread (dd reads
  `_MEMALLOC_ON_THREAD` directly).
  */
 bool pyroscope_memalloc_on_thread(void);
-
-/*
- Acquire the calling thread's reentrancy guard. Returns false, and does
- not acquire, on a reentrant call (assert builds abort instead). After
- true, the caller owns the guard and must release it exactly once, on the
- same thread, with `pyroscope_memalloc_reentrant_release`.
- */
-bool pyroscope_memalloc_reentrant_acquire(void);
-
-/*
- Release a guard acquired by `pyroscope_memalloc_reentrant_acquire`. Call
- it only if that returned true.
- */
-void pyroscope_memalloc_reentrant_release(void);
-
-/*
- dd's `traceback_t` constructor; collects the current thread's frames.
- Unsafe: needs the GIL. Free the result with `pyroscope_traceback_free`.
- */
-Traceback *pyroscope_traceback_new(uintptr_t size,
-                                   uintptr_t weighted_size,
-                                   uint16_t max_nframe,
-                                   PyMemAllocatorDomain domain);
-
-/*
- Free a traceback from `pyroscope_traceback_new`.
- */
-void pyroscope_traceback_free(Traceback *tb);
-
-/*
- `traceback_t::init_sample`. Unsafe: needs the GIL.
- */
-void pyroscope_traceback_init_sample(Traceback *tb,
-                                     uintptr_t size,
-                                     uintptr_t weighted_size,
-                                     uint16_t max_nframe,
-                                     PyMemAllocatorDomain domain);
-
-/*
- `traceback_t::sample.clear()`.
- */
-void pyroscope_traceback_clear(Traceback *tb);
-
-/*
- `traceback_t::sample.export_sample()`.
- */
-void pyroscope_traceback_export_sample(Traceback *tb);
-
-/*
- `traceback_t::sample.reset_alloc()`.
- */
-void pyroscope_traceback_reset_alloc(Traceback *tb);
-
-/*
- `traceback_t::sample.push_heap(size, count)`.
- */
-void pyroscope_traceback_push_heap(Traceback *tb,
-                                   uintptr_t size,
-                                   uintptr_t count);
-
-extern void memalloc_heap_postfork_child(void);
 
 FFIInternedString pyroscope_string_table_intern_utf8(FFIStringView s);
 

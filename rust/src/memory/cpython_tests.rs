@@ -5,7 +5,8 @@
 use super::frame::{
     InterpreterFrame, get_code_if_not_skip, memalloc_get_lineno, unicode_to_str_no_alloc,
 };
-use super::traceback::{self, TRACEBACK_MAX_NFRAME, Traceback};
+use super::heap;
+use super::traceback::{TRACEBACK_MAX_NFRAME, Traceback};
 use crate::encode::pprof::TimeRange;
 use crate::encode::pprof::proto::Profile;
 use prost::Message;
@@ -13,7 +14,7 @@ use pyo3::ffi::PyMemAllocatorDomain;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule, PyString};
 use pyroscope_python_offsets as layout;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -41,7 +42,7 @@ fn alloc_values() -> Vec<i64> {
     vec![85, WEIGHTED_SIZE as i64, 0, 0]
 }
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
     Python::initialize();
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Start from an empty profile.
@@ -391,81 +392,221 @@ fn reports_a_thread_without_python_frames() {
     assert_eq!(samples, expected);
 }
 
-/// Test hook: dd's heap tracker sequence for one sampled allocation, through
-/// the C ABI the C++ heap tracker uses.
+/// Test hook for the heap tracker tests: the allocator hook's call for an
+/// allocation of `size` bytes at `ptr`.
 #[pyfunction]
-fn lifecycle() -> Vec<Vec<Sample>> {
-    let mut exports = Vec::new();
-    // SAFETY: the GIL is held, and tb is only used here, then freed.
+fn heap_track(ptr: usize, size: usize) {
+    // SAFETY: the GIL is held, as in the allocator hooks. The tracker never
+    // dereferences the address.
     unsafe {
-        // memalloc_heap_track: a traceback with allocation data only, exported
-        // right away; then the allocation data is reset and the heap data pushed.
-        let tb = traceback::pyroscope_traceback_new(
-            SIZE,
-            WEIGHTED_SIZE,
+        heap::memalloc_heap_track_invokes_cpython(
             128,
+            ptr as *mut c_void,
+            size,
             PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
         );
-        traceback::pyroscope_traceback_export_sample(tb);
-        exports.push(take_samples());
-        traceback::pyroscope_traceback_reset_alloc(tb);
-        traceback::pyroscope_traceback_push_heap(tb, WEIGHTED_SIZE, 7);
-        // export_heap_no_cpython, for each heap profile while it is live.
-        for _ in 0..2 {
-            traceback::pyroscope_traceback_export_sample(tb);
-            exports.push(take_samples());
-        }
-        // untrack: back to the pool, cleared. A cleared sample exports nothing.
-        traceback::pyroscope_traceback_clear(tb);
-        traceback::pyroscope_traceback_export_sample(tb);
-        exports.push(take_samples());
-        // Reused from the pool for a zero-size allocation: counted as size 1.
-        traceback::pyroscope_traceback_init_sample(
-            tb,
-            0,
-            100,
-            128,
-            PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
-        );
-        traceback::pyroscope_traceback_export_sample(tb);
-        exports.push(take_samples());
-        traceback::pyroscope_traceback_free(tb);
     }
-    exports
 }
 
+/// The heap tracker's Python call sites, with the lines of their calls.
+const HEAP_SOURCE: &CStr = c"def heap_leaf(ptr, size):
+    heap_track(ptr, size)
+def big(ptr):
+    heap_leaf(ptr, 3000)
+def small(ptr):
+    heap_leaf(ptr, 1000)
+def sized(ptr, size):
+    heap_leaf(ptr, size)
+";
+
+fn heap_stack(entry: &str, line: i64) -> Vec<Frame> {
+    vec![
+        (entry.to_owned(), "<string>".to_owned(), line),
+        ("heap_leaf".to_owned(), "<string>".to_owned(), 2),
+    ]
+}
+
+fn heap_module(py: Python<'_>) -> Bound<'_, PyModule> {
+    let module = PyModule::new(py, "memalloc_heap").unwrap();
+    module
+        .add_function(wrap_pyfunction!(heap_track, &module).unwrap())
+        .unwrap();
+    py.run(HEAP_SOURCE, Some(&module.dict()), None).unwrap();
+    module
+}
+
+/// Exports the live heap samples (the dump path's `memalloc_heap_py`, which
+/// only runs while the C++ hooks are installed) and takes the profile.
+fn take_heap_samples() -> Vec<Sample> {
+    // SAFETY: the callers hold the GIL.
+    unsafe { heap::memalloc_heap_no_cpython() };
+    take_samples()
+}
+
+/// The heap tracker through the C ABI the allocator hooks call: every
+/// allocation is exported once as an allocation sample when it is sampled,
+/// and as a heap sample with every export while it is tracked.
 #[test]
-fn exports_alloc_then_heap_values_like_the_heap_tracker() {
+fn tracks_untracks_and_exports_heap_samples() {
     let _guard = lock();
     Python::attach(|py| {
-        let module = module(py, "memalloc_stacks.py", "memalloc_stacks_lifecycle");
-        module
-            .add_function(wrap_pyfunction!(lifecycle, &module).unwrap())
-            .unwrap();
-        py.run(
-            c"def lifecycle_leaf():\n    return lifecycle()\n",
-            Some(&module.dict()),
-            None,
-        )
+        let module = heap_module(py);
+        let call = |entry: &str, args: (usize,)| {
+            module.getattr(entry).unwrap().call1(args).unwrap();
+        };
+        let big = heap_stack("big", 4);
+        let small = heap_stack("small", 6);
+        // SAFETY (all heap calls below): the GIL is held.
+        unsafe {
+            // Sample size 0: every allocation of a few bytes or more is
+            // sampled, weighted with its own size, with a heap count of 1.
+            assert!(heap::memalloc_heap_tracker_init_no_cpython(0));
+            // Already initialized: the tracker, and its sample size, stay.
+            assert!(!heap::memalloc_heap_tracker_init_no_cpython(4096));
+
+            call("big", (0x1000,));
+            assert_eq!(take_samples(), vec![(big.clone(), vec![1, 3000, 0, 0])]);
+            call("small", (0x2000,));
+            assert_eq!(take_samples(), vec![(small.clone(), vec![1, 1000, 0, 0])]);
+
+            // Live samples are exported with every heap export.
+            let both = vec![
+                (big.clone(), vec![0, 0, 1, 3000]),
+                (small.clone(), vec![0, 0, 1, 1000]),
+            ];
+            assert_eq!(take_heap_samples(), both);
+            assert_eq!(take_heap_samples(), both);
+
+            // Untracked allocations are not.
+            heap::memalloc_heap_untrack_no_cpython(0x1000 as *mut c_void);
+            assert_eq!(
+                take_heap_samples(),
+                vec![(small.clone(), vec![0, 0, 1, 1000])]
+            );
+            // Untracking it again, or an address never tracked, does nothing.
+            heap::memalloc_heap_untrack_no_cpython(0x1000 as *mut c_void);
+            heap::memalloc_heap_untrack_no_cpython(0x3000 as *mut c_void);
+            assert_eq!(
+                take_heap_samples(),
+                vec![(small.clone(), vec![0, 0, 1, 1000])]
+            );
+
+            // A realloc hook's sequence: untrack the old address, track the
+            // new one (the traceback comes from the pool).
+            heap::memalloc_heap_untrack_no_cpython(0x2000 as *mut c_void);
+            call("big", (0x2000,));
+            assert_eq!(take_samples(), vec![(big.clone(), vec![1, 3000, 0, 0])]);
+            assert_eq!(
+                take_heap_samples(),
+                vec![(big.clone(), vec![0, 0, 1, 3000])]
+            );
+
+            // Deinit drops the live samples; deinit is idempotent, and nothing
+            // is tracked or exported without a tracker.
+            heap::memalloc_heap_tracker_deinit_no_cpython();
+            assert_eq!(take_heap_samples(), vec![]);
+            heap::memalloc_heap_tracker_deinit_no_cpython();
+            call("small", (0x4000,));
+            heap::memalloc_heap_untrack_no_cpython(0x4000 as *mut c_void);
+            assert_eq!(take_heap_samples(), vec![]);
+        }
+    });
+}
+
+/// The weights and counts of the samples of a tracker with a real sampling
+/// interval, from the sampling targets libstdc++ draws for it.
+#[test]
+fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
+    let _guard = lock();
+    // The targets of a 1024-byte interval (sampling_reference.rs).
+    let (_, targets) = super::sampling_reference::NEXT_SAMPLE_SIZE
+        .iter()
+        .find(|(sample_size, _)| *sample_size == 1024)
         .unwrap();
-        let exports: Vec<Vec<Sample>> = module
-            .getattr("lifecycle_leaf")
-            .unwrap()
-            .call0()
-            .unwrap()
-            .extract()
-            .unwrap();
-        let stack = vec![("lifecycle_leaf".to_owned(), "<string>".to_owned(), 2)];
-        assert_eq!(
-            exports,
-            vec![
-                vec![(stack.clone(), alloc_values())],
-                vec![(stack.clone(), vec![0, 0, 7, WEIGHTED_SIZE as i64])],
-                vec![(stack.clone(), vec![0, 0, 7, WEIGHTED_SIZE as i64])],
-                vec![],
-                vec![(stack, vec![100, 100, 0, 0])],
-            ]
-        );
+    assert_eq!(targets[..4], [77, 10, 284, 842]);
+    // 1 / (1 - exp(-100 / 1024)) = 10.75
+    let heap_count = 10;
+    let sized = heap_stack("sized", 8);
+    Python::attach(|py| {
+        let module = heap_module(py);
+        let gc = py.import("gc").unwrap();
+        let gc_enabled = || -> bool { gc.call_method0("isenabled").unwrap().extract().unwrap() };
+        let gc_was_enabled = gc_enabled();
+        // SAFETY (all heap calls below): the GIL is held.
+        unsafe {
+            assert!(heap::memalloc_heap_tracker_init_no_cpython(1024));
+            // 100-byte allocations: the first reaches the first target (77),
+            // the second the next (10), then three make 300 >= 284 and nine
+            // make 900 >= 842. Each sample weighs the bytes since the last.
+            let mut sampled = Vec::new();
+            for index in 0..14 {
+                module
+                    .getattr("sized")
+                    .unwrap()
+                    .call1((0x10000 + index * 16, 100))
+                    .unwrap();
+                for (stack, values) in take_samples() {
+                    assert_eq!(stack, sized);
+                    sampled.push((index, values));
+                }
+            }
+            assert_eq!(
+                sampled,
+                vec![
+                    (0, vec![1, 100, 0, 0]),
+                    (1, vec![1, 100, 0, 0]),
+                    (4, vec![3, 300, 0, 0]),
+                    (13, vec![9, 900, 0, 0]),
+                ]
+            );
+            // The heap samples aggregate on their stack: their weighted sizes,
+            // and the count of each, from the allocation's own size.
+            assert_eq!(
+                take_heap_samples(),
+                vec![(sized.clone(), vec![0, 0, 4 * heap_count, 1400])]
+            );
+            // Only sampled allocations are tracked.
+            for index in [2, 3, 5] {
+                heap::memalloc_heap_untrack_no_cpython((0x10000 + index * 16) as *mut c_void);
+            }
+            heap::memalloc_heap_untrack_no_cpython((0x10000 + 4 * 16) as *mut c_void);
+            assert_eq!(
+                take_heap_samples(),
+                vec![(sized.clone(), vec![0, 0, 3 * heap_count, 1100])]
+            );
+
+            // A reentrant call (here: inside another hook's guard) is not
+            // sampled, but its bytes count towards the next sample, as in dd,
+            // where the guard is taken after the sampling decision. Assert
+            // builds abort on it instead.
+            if !cfg!(memalloc_assert_on_reentry) {
+                let outer = super::reentrant::ReentrantGuard::acquire().unwrap();
+                // The next target is 452.
+                assert_eq!(targets[4], 452);
+                module
+                    .getattr("sized")
+                    .unwrap()
+                    .call1((0x20000, 500))
+                    .unwrap();
+                drop(outer);
+                assert_eq!(take_samples(), vec![]);
+                module
+                    .getattr("sized")
+                    .unwrap()
+                    .call1((0x20010, 100))
+                    .unwrap();
+                assert_eq!(take_samples(), vec![(sized.clone(), vec![6, 600, 0, 0])]);
+                heap::memalloc_heap_untrack_no_cpython(0x20000 as *mut c_void);
+                assert_eq!(
+                    take_heap_samples(),
+                    vec![(sized.clone(), vec![0, 0, 4 * heap_count, 1700])]
+                );
+            }
+            heap::memalloc_heap_tracker_deinit_no_cpython();
+        }
+        // The GC (disabled during traceback collection before 3.12) is back
+        // to its state.
+        assert_eq!(gc_enabled(), gc_was_enabled);
     });
 }
 

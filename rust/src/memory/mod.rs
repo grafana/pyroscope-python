@@ -1,8 +1,22 @@
 #[cfg(all(test, not(miri)))]
 mod cpython_tests;
 mod frame;
+#[cfg_attr(
+    Py_3_12,
+    allow(
+        dead_code,
+        reason = "the heap tracker only disables the GC before 3.12"
+    )
+)]
+mod gc_guard;
+mod gil_cell;
+mod heap;
 mod linetable;
+mod random;
 mod reentrant;
+#[cfg(test)]
+#[rustfmt::skip]
+mod sampling_reference;
 mod traceback;
 
 use crate::encode::pprof::ffi::{FFIFrame, FFISampleValues};
@@ -56,9 +70,10 @@ pub fn stop(_py: Python<'_>) {
     implementation::clear_samples();
 }
 
-pub fn postfork_child() {
+pub fn postfork_child(_py: Python<'_>) {
+    // SAFETY: the GIL is held.
     unsafe {
-        implementation::memalloc_heap_postfork_child();
+        heap::memalloc_heap_postfork_child();
     }
     implementation::postfork_child();
 }
@@ -91,7 +106,6 @@ mod implementation {
         pub fn memalloc_stop();
         // flush heap inuse samples
         pub fn memalloc_heap_py();
-        pub fn memalloc_heap_postfork_child();
     }
 
     pub fn push_sample(frames: &[FFIFrame], values: &FFISampleValues) {

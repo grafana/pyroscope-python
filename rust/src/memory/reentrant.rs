@@ -6,10 +6,9 @@
 //! used to prevent reentrant heap tracking (which would corrupt the heap
 //! tracker's data structures) and to detect reentrant calls in assert builds.
 //!
-//! The C++ that is not ported yet reaches it through the `extern "C"`
-//! functions at the end of this file (declared in
-//! `rust/include/pyroscope_ffi.h`; `dd-trace-py/pyroscope/ReentrantGuard.h`
-//! wraps them in dd's `memalloc_reentrant_guard_t`).
+//! The C++ allocator hooks that are not ported yet read the flag through
+//! `pyroscope_memalloc_on_thread` (declared in `rust/include/pyroscope_ffi.h`)
+//! in assert builds.
 //!
 //! # Thread-local storage
 //!
@@ -42,7 +41,6 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::mem;
 
 thread_local! {
     /// dd's `_MEMALLOC_ON_THREAD`.
@@ -116,25 +114,6 @@ pub extern "C" fn pyroscope_memalloc_on_thread() -> bool {
     MEMALLOC_ON_THREAD.get()
 }
 
-/// Acquire the calling thread's reentrancy guard. Returns false, and does
-/// not acquire, on a reentrant call (assert builds abort instead). After
-/// true, the caller owns the guard and must release it exactly once, on the
-/// same thread, with `pyroscope_memalloc_reentrant_release`.
-#[unsafe(no_mangle)]
-pub extern "C" fn pyroscope_memalloc_reentrant_acquire() -> bool {
-    // Ownership passes to the caller; the release below takes it back.
-    ReentrantGuard::acquire().map(mem::forget).is_some()
-}
-
-/// Release a guard acquired by `pyroscope_memalloc_reentrant_acquire`. Call
-/// it only if that returned true.
-#[unsafe(no_mangle)]
-pub extern "C" fn pyroscope_memalloc_reentrant_release() {
-    drop(ReentrantGuard {
-        _not_send: PhantomData,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,26 +153,15 @@ mod tests {
             on_thread(),
             "a failed acquire must not release the outer guard's flag"
         );
-        assert!(!pyroscope_memalloc_reentrant_acquire());
-        assert!(
-            on_thread(),
-            "a failed FFI acquire must not release the outer guard's flag"
-        );
 
         drop(outer);
         assert!(!on_thread(), "the owner releases the flag");
     }
 
     #[test]
-    fn ffi_acquire_and_release() {
+    fn ffi_reads_the_flag() {
         assert!(!pyroscope_memalloc_on_thread());
-        assert!(pyroscope_memalloc_reentrant_acquire());
-        assert!(pyroscope_memalloc_on_thread());
-        assert!(on_thread());
-        pyroscope_memalloc_reentrant_release();
-        assert!(!pyroscope_memalloc_on_thread());
-
-        let guard = ReentrantGuard::acquire().expect("released, so it acquires again");
+        let guard = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
         assert!(pyroscope_memalloc_on_thread());
         drop(guard);
         assert!(!pyroscope_memalloc_on_thread());

@@ -1680,6 +1680,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "cmake",
+ "hashbrown 0.17.1",
  "kindasafe_init",
  "lazy_static",
  "libc",

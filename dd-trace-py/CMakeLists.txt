@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.19)
 include(CheckIPOSupported)
 include(CheckSymbolExists)
-include(FetchContent)
 
 project(_memalloc)
 
@@ -10,24 +9,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Add compile options
 add_compile_options(-fPIC -fvisibility=hidden -pthread -Wall -Wextra)
-
-# Abseil: HeapMapType is backed by absl::flat_hash_map (Swiss Tables). absl is built as
-# static libraries (no BUILD_SHARED_LIBS), position-independent so it can be merged into
-# the final shared Python extension. Tag matches dd-trace-py's pinned version.
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(ABSL_USE_GOOGLETEST_HEAD OFF CACHE BOOL "" FORCE)
-set(ABSL_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
-set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "" FORCE)
-FetchContent_Declare(
-        absl
-        GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
-        GIT_TAG 20250127.1
-        GIT_SHALLOW TRUE
-        GIT_PROGRESS TRUE)
-FetchContent_MakeAvailable(absl)
 
 # Find Python (be flexible about what's available in build environments)
 find_package(Python3 COMPONENTS Interpreter Development)
@@ -59,7 +40,6 @@ set(COLLECTOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ddtrace/profiling/collector)
 
 set(MEMALLOC_SOURCES
         ${COLLECTOR_DIR}/_memalloc.cpp
-        ${COLLECTOR_DIR}/_memalloc_heap.cpp
 )
 
 set(FULL_EXTENSION_NAME "datadog_mem_profiler")
@@ -73,7 +53,7 @@ target_include_directories(pyroscope_common INTERFACE
 target_include_directories(pyroscope_common SYSTEM INTERFACE ${Python3_INCLUDE_DIRS})
 
 add_library(pyroscope_memalloc OBJECT ${MEMALLOC_SOURCES})
-target_link_libraries(pyroscope_memalloc PRIVATE pyroscope_common absl::flat_hash_map)
+target_link_libraries(pyroscope_memalloc PRIVATE pyroscope_common)
 
 target_compile_options(pyroscope_memalloc PRIVATE -Werror)
 
@@ -104,11 +84,6 @@ endif ()
 if (TARGET Python3::Python AND NOT APPLE)
     target_link_libraries(${FULL_EXTENSION_NAME} PRIVATE Python3::Python)
 endif ()
-
-# Compile against absl::flat_hash_map (brings in include dirs and records absl as a link
-# dependency). Since this is a STATIC library, the absl object code is not archived in here;
-# we merge it explicitly via bundle_static_library below.
-target_link_libraries(${FULL_EXTENSION_NAME} PRIVATE absl::flat_hash_map)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/BundleStaticLibrary.cmake)
 

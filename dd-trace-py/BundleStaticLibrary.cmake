@@ -1,8 +1,7 @@
 # bundle_static_library(<tgt> <bundled_name>)
 #
-# Recursively collects every STATIC_LIBRARY in the link closure of <tgt> (our library plus
-# the absl libraries pulled in transitively by absl::flat_hash_map) and merges them into a
-# single archive lib<bundled_name>.a. The Rust cdylib link step (rust/build.rs) is not
+# Recursively collects every STATIC_LIBRARY in the link closure of <tgt> (today only our
+# library itself) and merges them into a single archive lib<bundled_name>.a. The Rust cdylib link step (rust/build.rs) is not
 # CMake-aware and cannot follow CMake's transitive link deps, so it links this one merged
 # archive instead.
 function(bundle_static_library tgt_name bundled_tgt_name)

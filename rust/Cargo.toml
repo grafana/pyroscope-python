@@ -32,6 +32,7 @@ crate-type = ["cdylib"]
 name = "_native"
 
 [dependencies]
+hashbrown = "0.17.1"
 pyroscope-pprof = { path = "crates/pprof" }
 pyroscope-python-offsets = { path = "crates/python-offsets" }
 pyroscope-python-resolve = { path = "crates/python-resolve" }

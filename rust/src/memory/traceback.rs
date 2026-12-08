@@ -11,11 +11,6 @@
 //! tracker exports them: once right away as an allocation sample, and with every
 //! heap profile while the allocation is live.
 //!
-//! The C++ heap tracker that is not ported yet owns tracebacks through the
-//! `extern "C"` functions at the end of this file (declared in
-//! `rust/include/pyroscope_ffi.h`; `dd-trace-py/pyroscope/Traceback.h` wraps them
-//! in dd's `traceback_t`).
-//!
 //! Interning and exporting take the string-table and profile-builder locks, one
 //! at a time and never nested, and only allocate with the Rust allocator (libc
 //! `malloc`), which never re-enters the Python allocator hooks.
@@ -40,14 +35,8 @@ pub const TRACEBACK_MAX_NFRAME: u16 = 600;
 /// backend frame limit while still keeping allocator-hook traversal finite.
 const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 
-/// The maximum number of traceback samples we can store in the heap profiler
-/// (dd: `UINT16_MAX`, spelled out for cbindgen).
-#[allow(
-    dead_code,
-    reason = "used by the C++ heap tracker through the cbindgen header until it is ported"
-)]
-pub const TRACEBACK_ARRAY_MAX_COUNT: usize = 65535;
-const _: () = assert!(TRACEBACK_ARRAY_MAX_COUNT == u16::MAX as usize);
+/// The maximum number of traceback samples we can store in the heap profiler.
+pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
 const fn zero_values() -> FFISampleValues {
     FFISampleValues {
@@ -168,7 +157,7 @@ impl Sample {
 
 /// dd's `traceback_t`. Its `birth_ns` is not kept: Pyroscope exports no
 /// object ages.
-pub struct Traceback {
+pub(crate) struct Traceback {
     pub(crate) sample: Sample,
 }
 
@@ -205,15 +194,8 @@ impl Traceback {
         max_nframe: u16,
         domain: PyMemAllocatorDomain,
     ) {
-        // Size 0 allocations are legal and we can hypothetically sample them,
-        // e.g. if an allocation during sampling pushes us over the next sampling threshold,
-        // but we can't sample it, so we sample the next allocation which happens to be 0
-        // bytes. Defensively make sure size isn't 0.
-        let adjusted_size = if size > 0 { size } else { 1 };
-        let scaled_count = weighted_size as f64 / adjusted_size as f64;
-        let count = scaled_count as usize;
-
-        self.sample.push_alloc(weighted_size, count);
+        self.sample
+            .push_alloc(weighted_size, alloc_count(size, weighted_size));
         // Pyroscope patch: the allocator domain is not exported by the Rust
         // profile builder.
         let _ = domain;
@@ -224,6 +206,18 @@ impl Traceback {
         // no effect.
         push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe);
     }
+}
+
+/// The allocation count of a sample: how many allocations of `size` bytes its
+/// weighted size stands for (from dd's `traceback_t::init_sample`).
+pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
+    // Size 0 allocations are legal and we can hypothetically sample them,
+    // e.g. if an allocation during sampling pushes us over the next sampling threshold,
+    // but we can't sample it, so we sample the next allocation which happens to be 0
+    // bytes. Defensively make sure size isn't 0.
+    let adjusted_size = if size > 0 { size } else { 1 };
+    let scaled_count = weighted_size as f64 / adjusted_size as f64;
+    scaled_count as usize
 }
 
 /// dd's `push_stacktrace_to_sample_no_refcount`: collect frames from the
@@ -296,78 +290,4 @@ fn push_stacktrace_to_sample_no_refcount(sample: &mut Sample, max_nframe: u16) {
             current = frame::get_previous_frame(current);
         }
     }
-}
-
-// Temporary C ABI for the C++ heap tracker (dd-trace-py/pyroscope/Traceback.h),
-// until it is ported. A handle is a `Box<Traceback>` owned by one C++
-// `traceback_t`, which calls these with the GIL held. cbindgen copies the docs
-// into the header, so they stay short.
-
-/// dd's `traceback_t` constructor; collects the current thread's frames.
-/// Unsafe: needs the GIL. Free the result with `pyroscope_traceback_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_new(
-    size: usize,
-    weighted_size: usize,
-    max_nframe: u16,
-    domain: PyMemAllocatorDomain,
-) -> *mut Traceback {
-    Box::into_raw(Box::new(Traceback::new(
-        size,
-        weighted_size,
-        max_nframe,
-        domain,
-    )))
-}
-
-/// Free a traceback from `pyroscope_traceback_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_free(tb: *mut Traceback) {
-    // SAFETY: tb comes from pyroscope_traceback_new and is not used afterwards.
-    drop(unsafe { Box::from_raw(tb) });
-}
-
-/// `traceback_t::init_sample`. Unsafe: needs the GIL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_init_sample(
-    tb: *mut Traceback,
-    size: usize,
-    weighted_size: usize,
-    max_nframe: u16,
-    domain: PyMemAllocatorDomain,
-) {
-    // SAFETY: tb is live, and only its owner (with the GIL) calls this.
-    unsafe { &mut *tb }.init_sample(size, weighted_size, max_nframe, domain);
-}
-
-/// `traceback_t::sample.clear()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_clear(tb: *mut Traceback) {
-    // SAFETY: tb is live, and only its owner (with the GIL) calls this.
-    unsafe { &mut *tb }.sample.clear();
-}
-
-/// `traceback_t::sample.export_sample()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_export_sample(tb: *mut Traceback) {
-    // SAFETY: tb is live, and only its owner (with the GIL) calls this.
-    unsafe { &mut *tb }.sample.export_sample();
-}
-
-/// `traceback_t::sample.reset_alloc()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_reset_alloc(tb: *mut Traceback) {
-    // SAFETY: tb is live, and only its owner (with the GIL) calls this.
-    unsafe { &mut *tb }.sample.reset_alloc();
-}
-
-/// `traceback_t::sample.push_heap(size, count)`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyroscope_traceback_push_heap(
-    tb: *mut Traceback,
-    size: usize,
-    count: usize,
-) {
-    // SAFETY: tb is live, and only its owner (with the GIL) calls this.
-    unsafe { &mut *tb }.sample.push_heap(size, count);
 }
