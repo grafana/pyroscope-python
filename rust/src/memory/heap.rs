@@ -239,15 +239,22 @@ impl HeapTracker {
 
     /// Export the live samples, as heap values, to the memory profile.
     ///
-    /// `export_sample` only interns (string table lock) and pushes to the
-    /// profile builder (its lock), with Rust allocations: nothing in it can
-    /// reach the tracker again, which is why dd can iterate the map inside
-    /// its debug-checked critical section, as this does.
+    /// Exporting a sample only pushes to the profile builder (its lock), with
+    /// Rust allocations: nothing in it can reach the tracker again, which is
+    /// why dd can iterate the map inside its debug-checked critical section,
+    /// as this does.
     pub(crate) fn export_heap_no_cpython(&mut self) {
         // Iterate over live samples and export them.
-        for tb in self.allocs_m.values_mut() {
-            tb.sample.export_sample();
-        }
+        // Pyroscope: with the profile builder locked once for all of them
+        // (Pyroscope::Sample's export locked it for each). Their frames are
+        // complete (the walk appended any truncation marker), so nothing is
+        // interned under this lock.
+        let allocs_m = &self.allocs_m;
+        super::with_profile_builder(|pb| {
+            for tb in allocs_m.values() {
+                tb.sample.export_sample_to(pb);
+            }
+        });
 
         // Pyroscope patch: heap samples are exported through the Rust profile
         // builder, which has no Datadog profile-state statistics object.

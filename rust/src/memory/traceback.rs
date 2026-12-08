@@ -14,13 +14,15 @@
 //!
 //! Interning and exporting take the string-table and profile-builder locks, one
 //! at a time and never nested, and only allocate with the Rust allocator (libc
-//! `malloc`), which never re-enters the Python allocator hooks.
+//! `malloc`), which never re-enters the Python allocator hooks. The walk takes
+//! the string-table lock once for all its frames, and the heap export the
+//! profile-builder lock once for all its samples.
 
 use pyo3::ffi::{PyMemAllocatorDomain, PyThreadState};
 
 use super::frame;
-use crate::encode::interner;
-use crate::encode::pprof::{InternedFrame, StringID};
+use crate::encode::interner::Interner;
+use crate::encode::pprof::{InternedFrame, MemoryProfile, PProfBuilder, StringID};
 
 /// The maximum number of frames we can collect for a traceback.
 /// Limited by the backend's maximum accepted frame count.
@@ -73,16 +75,41 @@ impl Sample {
         });
     }
 
-    /// Interns the names and appends a frame, or records the drop once the
-    /// frame buffer is full.
-    fn push_frame(&mut self, function_name: &str, file_name: &str, line: i32) {
+    /// Interns the names with `strings` and appends a frame, or records the
+    /// drop once the frame buffer is full.
+    fn push_frame(
+        &mut self,
+        strings: &mut Interner,
+        function_name: &str,
+        file_name: &str,
+        line: i32,
+    ) {
         if self.frames.len() >= self.max_nframes {
             self.incr_dropped_frames();
             return;
         }
-        let function_name = interner::intern(function_name);
-        let file_name = interner::intern(file_name);
+        let function_name = strings.intern(function_name);
+        let file_name = strings.intern(file_name);
         self.push_frame_impl(function_name, file_name, line);
+    }
+
+    /// Ends a walk: after a truncated one, appends the countless
+    /// `<truncated>` frame on the root side, once.
+    ///
+    /// Pyroscope deviation: `Pyroscope::Sample` appends the marker at its
+    /// first export, which here always follows the walk right away (the heap
+    /// tracker exports every sample before it tracks it), so the frames are
+    /// the same. Appending it with the walk's string-table lock leaves the
+    /// exports nothing to intern: the heap export can then hold the profile
+    /// builder's lock for all its samples, which the lock order would not
+    /// allow if it interned.
+    fn push_truncation_marker(&mut self, strings: &mut Interner) {
+        if self.truncated {
+            const MARKER: &str = "<truncated>";
+            let id = strings.intern(MARKER);
+            self.push_frame_impl(id, id, 0);
+            self.truncated = false;
+        }
     }
 
     pub(crate) fn push_alloc(&mut self, size: usize, count: usize) {
@@ -106,21 +133,19 @@ impl Sample {
         self.truncated = false;
     }
 
-    /// Pushes the frames and values to the memory profile. On the first export
-    /// after a truncated walk, the countless `<truncated>` frame is appended on
-    /// the root side, once: it stays in the frames for later (heap) exports.
-    /// A sample without frames is not exported.
-    pub(crate) fn export_sample(&mut self) {
-        if self.truncated {
-            const MARKER: &str = "<truncated>";
-            let id = interner::intern(MARKER);
-            self.push_frame_impl(id, id, 0);
-            self.truncated = false;
-        }
+    /// Pushes the frames and values to the memory profile. A sample without
+    /// frames is not exported.
+    pub(crate) fn export_sample(&self) {
+        super::with_profile_builder(|pb| self.export_sample_to(pb));
+    }
+
+    /// [`Sample::export_sample`] into the memory profile's builder, which the
+    /// caller locked (for many samples).
+    pub(crate) fn export_sample_to(&self, pb: &mut PProfBuilder<MemoryProfile>) {
         if self.frames.is_empty() {
             return;
         }
-        super::push_sample(&self.frames, &self.values);
+        super::add_sample(pb, &self.frames, &self.values);
     }
 
     /// Pyroscope patch: appends one countless `<truncated>` frame where upstream
@@ -257,8 +282,12 @@ unsafe fn push_stacktrace_to_sample_no_refcount(
     // thread's, so every frame reached from it is on the current thread's
     // frame chain and keeps its code object alive; see the frame module docs.
     let current_frame = unsafe { frame::get_frame_from_tstate(tstate) };
+    // Pyroscope: one string-table lock for the whole walk (Pyroscope::Sample
+    // interned each string with its own call). Nothing in the walk takes
+    // another lock or calls into CPython.
+    let mut strings = Interner::lock();
     if current_frame.is_null() {
-        sample.push_frame("<no Python frames>", "<unknown>", 0);
+        sample.push_frame(&mut strings, "<no Python frames>", "<unknown>", 0);
         return;
     }
 
@@ -289,10 +318,11 @@ unsafe fn push_stacktrace_to_sample_no_refcount(
                 let filename = frame::unicode_to_str_no_alloc(frame::get_code_filename(code));
                 let line = frame::memalloc_get_lineno(current, code);
 
-                sample.push_frame(name, filename, line);
+                sample.push_frame(&mut strings, name, filename, line);
                 pushed_frames += 1;
             }
             current = frame::get_previous_frame(current);
         }
     }
+    sample.push_truncation_marker(&mut strings);
 }

@@ -144,7 +144,7 @@ pub(super) fn take_samples() -> Vec<Sample> {
 #[pyfunction]
 fn collect() -> Vec<Sample> {
     let max_nframe = MAX_NFRAME.load(Ordering::Relaxed);
-    let mut tb = collect_traceback(max_nframe, PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ);
+    let tb = collect_traceback(max_nframe, PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ);
     tb.sample.export_sample();
     take_samples()
 }
@@ -429,7 +429,7 @@ fn reports_a_thread_without_python_frames() {
     let _guard = lock();
     let samples = std::thread::spawn(|| {
         Python::attach(|_| {
-            let mut tb = collect_traceback(128, PyMemAllocatorDomain::PYMEM_DOMAIN_MEM);
+            let tb = collect_traceback(128, PyMemAllocatorDomain::PYMEM_DOMAIN_MEM);
             tb.sample.export_sample();
             take_samples()
         })
@@ -695,8 +695,10 @@ fn keeps_one_truncation_marker_across_exports() {
             .unwrap();
         module.getattr("keep").unwrap().call1((4,)).unwrap();
         let mut tb = KEPT.lock().unwrap().take().unwrap();
-        assert!(tb.sample.truncated());
-        assert_eq!(tb.sample.frames().len(), 2);
+        // The walk appended the marker: it is one of the frames, and no
+        // export adds another.
+        assert!(!tb.sample.truncated());
+        assert_eq!(tb.sample.frames().len(), 3);
         let stack = vec![
             truncated(),
             ("keep".to_owned(), "<string>".to_owned(), 3),
@@ -704,8 +706,6 @@ fn keeps_one_truncation_marker_across_exports() {
         ];
         tb.sample.export_sample();
         assert_eq!(take_samples(), vec![(stack.clone(), alloc_values())]);
-        // The marker is now one of the frames, and is not added again.
-        assert!(!tb.sample.truncated());
         assert_eq!(tb.sample.frames().len(), 3);
         tb.sample.reset_alloc();
         tb.sample.push_heap(WEIGHTED_SIZE, 1);

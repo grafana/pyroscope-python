@@ -91,29 +91,40 @@ pub fn postfork_child(py: Python<'_>) {
     let _ = PROFILE_BUILDER.leak_and_reset();
 }
 
-/// Adds the sample of one traceback to the memory profile: its frames,
+/// Runs `f` with the memory profile's builder locked, unless the lock is
+/// poisoned. Lock order: take the string table's lock first, if both are
+/// needed (see `crate::encode::interner::string_table`).
+fn with_profile_builder(f: impl FnOnce(&mut PProfBuilder<MemoryProfile>)) {
+    if let Ok(mut pb) = PROFILE_BUILDER.mutex().lock() {
+        f(&mut pb);
+    }
+}
+
+/// Adds the sample of one traceback to the memory profile `pb`: its frames,
 /// innermost first, and its values in the order of [`MemoryProfile`]'s sample
 /// types (alloc_objects, alloc_space, inuse_objects, inuse_space).
-fn push_sample(frames: &[InternedFrame], values: &SampleValues) {
-    if let Ok(mut pb) = PROFILE_BUILDER.mutex().lock() {
-        pb.add_sample(
-            frames.iter().map(|frame| {
-                (
-                    FunctionMirror {
-                        name: frame.function_name,
-                        filename: frame.file_name,
-                    },
-                    i64::from(frame.line),
-                )
-            }),
-            [
-                values.alloc_count as i64,
-                values.alloc_space as i64,
-                values.heap_count as i64,
-                values.heap_space as i64,
-            ],
-        );
-    }
+fn add_sample(
+    pb: &mut PProfBuilder<MemoryProfile>,
+    frames: &[InternedFrame],
+    values: &SampleValues,
+) {
+    pb.add_sample(
+        frames.iter().map(|frame| {
+            (
+                FunctionMirror {
+                    name: frame.function_name,
+                    filename: frame.file_name,
+                },
+                i64::from(frame.line),
+            )
+        }),
+        [
+            values.alloc_count as i64,
+            values.alloc_space as i64,
+            values.heap_count as i64,
+            values.heap_space as i64,
+        ],
+    );
 }
 
 pub fn dump_pprof(heap_sample_size: u64, time_range: &TimeRange) -> Option<Vec<u8>> {
