@@ -19,7 +19,10 @@
 //! # Safety
 //!
 //! Every function here requires the GIL to be held by the calling thread, which
-//! is the case in the `PYMEM_DOMAIN_OBJ` and `PYMEM_DOMAIN_MEM` allocator hooks.
+//! is the case in the `PYMEM_DOMAIN_OBJ` and `PYMEM_DOMAIN_MEM` allocator hooks
+//! when they collect a traceback (they check that the thread holds the
+//! profiled GIL, see the module docs of [`super::alloc`]; the GIL of the
+//! interpreter that owns the walked frames, which is all that matters here).
 //! The frame chain of the current thread then cannot change under us, each
 //! frame on it holds a strong reference to its code object, and a code object
 //! holds its name, filename and line table: all of them are alive and

@@ -56,8 +56,9 @@ pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// a child process of the test binary, with `envs` set, and fails unless it
 /// passes within a minute. Returns whether this process is that child, which
 /// then runs the test's body. For tests that change process-wide state that
-/// other tests rely on (tracemalloc wraps the allocators), or whose
-/// regression is a crash or a hang.
+/// other tests rely on (a subinterpreter disables `PyGILState_Check`,
+/// tracemalloc wraps the allocators), or whose regression is a crash or a
+/// hang.
 pub(super) fn in_child_process(name: &str, envs: &[(&str, &str)]) -> bool {
     const CHILD: &str = "PYROSCOPE_TEST_CHILD";
     if std::env::var_os(CHILD).is_some_and(|test| test == name) {
@@ -151,8 +152,16 @@ fn collect() -> Vec<Sample> {
 /// What the allocator hook collects for the calling thread, which holds the
 /// GIL.
 fn collect_traceback(max_nframe: u16, domain: PyMemAllocatorDomain) -> Traceback {
-    // SAFETY: the callers hold the GIL.
-    unsafe { Traceback::new(SIZE, WEIGHTED_SIZE, max_nframe, domain) }
+    // SAFETY: the callers hold the GIL, so the thread state is attached.
+    unsafe {
+        Traceback::new(
+            SIZE,
+            WEIGHTED_SIZE,
+            max_nframe,
+            domain,
+            pyo3::ffi::PyThreadState_Get(),
+        )
+    }
 }
 
 fn source_line(marker: &str) -> i64 {

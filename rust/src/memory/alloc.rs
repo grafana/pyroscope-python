@@ -8,17 +8,57 @@
 //! allocation to the heap tracker ([`heap::memalloc_heap_track_invokes_cpython`])
 //! and each free to it ([`heap::memalloc_heap_untrack_no_cpython`]).
 //!
-//! # The GIL
+//! # Threads and GILs
 //!
-//! The OBJ and MEM allocators are only called with the GIL held, so the hooks
-//! never run concurrently with each other or with start/stop, and dd protects
-//! the state they share (the contexts, `memalloc_enabled`, the heap tracker)
-//! with the GIL alone: [`GilCell`] here. (`PYMEM_DOMAIN_RAW` may be called
-//! without the GIL and is not hooked.) The exceptions are the saved
-//! allocator, which dd publishes with an atomic pointer into a two-slot buffer
-//! ([`SavedAllocator`]), and the tracked flag of each context, an atomic that
-//! the hooks read. Free-threaded CPython is unsupported: the build rejects
+//! `PyMem_SetAllocator` sets one allocator per domain for the whole process,
+//! so every thread that allocates through a hooked domain runs the hooks. dd
+//! assumes that all of them hold the GIL, so that the hooks never run
+//! concurrently with each other or with start/stop, and protects the state
+//! they share (the contexts, the heap tracker) with the GIL alone:
+//! [`GilCell`] here. That holds on Python 3.11, where every interpreter shares
+//! one GIL. From Python 3.12 (PEP 684) it does not: a subinterpreter with its
+//! own GIL (`concurrent.interpreters` on 3.14, `_interpreters` on 3.13,
+//! `_xxsubinterpreters` with `isolated=True` on 3.12) runs the same hooks
+//! while it holds *its* GIL, in parallel with the threads of the main
+//! interpreter, and dd's design then corrupts the heap tracker. (Reproducer:
+//! three `concurrent.interpreters` subinterpreters that allocate while the
+//! main interpreter does, with the memory profiler on, aborted with "double
+//! free or corruption" in every run.) The same goes for a caller that breaks
+//! the GIL contract of the OBJ and MEM domains, e.g. `PyObject_Malloc`
+//! through `ctypes`, which releases the GIL.
+//!
+//! Pyroscope deviation: the hooks only touch GIL-protected state after
+//! [`MemallocContext::tracks_calling_thread`] found that the calling thread
+//! holds the *profiled GIL*, the GIL of the interpreter that started the
+//! profiler: from 3.12, that the thread has an attached thread state whose
+//! interpreter uses that GIL. A thread that holds another GIL, or none, gets
+//! the saved allocator's result and nothing else: its allocations are not
+//! profiled. The check compares GILs, not interpreters, so subinterpreters
+//! that share the main interpreter's GIL (the legacy kind, as `mod_wsgi`
+//! creates) are profiled as before. It costs each hook a call to
+//! `PyThreadState_GetUnchecked`, two loads and a compare. On 3.11 the hooks
+//! only check that their domain is tracked, and callers must hold the GIL.
+//!
+//! So every access to GIL-protected state is made with the profiled GIL held:
+//! by the hooks after that check, and by start, stop, the heap export and the
+//! fork handler, which hold a [`Python`] token of the profiled interpreter.
+//! (`PYMEM_DOMAIN_RAW` may be called without the GIL and is not hooked.) The
+//! exceptions are the state that the hooks of every thread read: the saved
+//! allocator, which dd publishes with an atomic pointer into a two-slot
+//! buffer ([`SavedAllocator`]), and the tracked GIL of each context, an
+//! atomic. Free-threaded CPython is unsupported: the build rejects
 //! `Py_GIL_DISABLED`.
+//!
+//! A block that a profiled thread allocated and another GIL's thread frees is
+//! not untracked; see "Stale entries" in [`heap`]'s module docs.
+//!
+//! CPython installs an allocator with a plain struct copy, and
+//! `PyObject_Malloc` & co. read its `malloc` and `ctx` fields without
+//! synchronization, so a thread of another GIL that allocates while start or
+//! stop runs can see a mix of the old and the new allocator (with any
+//! allocator layer, tracemalloc included). For the hooks' side of that mix,
+//! each domain has its own hook functions, which find their context
+//! statically and ignore `ctx` (see `domain_hooks!`).
 //!
 //! # Other allocator layers
 //!
@@ -82,15 +122,14 @@
 //!
 //! dd keeps separate copies of the hook functions for the MEM domain
 //! (`memalloc_*_mem`), reading a separate saved-allocator buffer and atomic,
-//! "so each function can be reverted independently of the other". Here both
-//! domains share the hook functions, and each hook finds its domain's context
-//! and saved allocator through `ctx` ([`MemallocContext`]): the state of the
-//! two domains stays as separate as in dd.
+//! "so each function can be reverted independently of the other". So does
+//! this module: each [`MemallocContext`] holds its domain's saved allocator
+//! and state, and `domain_hooks!` defines its hook functions.
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::ffi::{PyMem_GetAllocator, PyMem_SetAllocator, PyMemAllocatorDomain, PyMemAllocatorEx};
@@ -108,38 +147,64 @@ struct MemallocContext {
     /// The domain we are tracking. dd assigns it in `memalloc_start`; it never
     /// changes, so it is set here.
     domain: PyMemAllocatorDomain,
+    /// The hook functions of the domain (dd's `memalloc_*` functions for the
+    /// OBJ domain, `memalloc_*_mem` for the MEM domain).
+    hooks: Hooks,
     /// The maximum number of frames collected in stack traces. Set by
     /// [`memalloc_start`].
     max_nframe: GilCell<u16>,
     /// The allocator the hooks forward to.
     saved_alloc: SavedAllocator,
-    /// Pyroscope: the domain is tracked, and the hooks report to the heap
-    /// tracker; otherwise they pass every call through (see the module docs).
-    tracked: AtomicBool,
+    /// Pyroscope: the profiled GIL while the domain is tracked, null while the
+    /// hooks pass every call through (see the module docs). Atomic: the
+    /// hooks of every thread read it.
+    tracked_gil: AtomicPtr<c_void>,
     /// Pyroscope: the hooks are, or may still be, in the domain's allocator
     /// chain: from their installation until a stop finds them on top and
     /// puts the saved allocator back.
     chained: GilCell<bool>,
 }
 
+/// The hook functions of one domain.
+struct Hooks {
+    malloc: extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    calloc: extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+    realloc: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
+    free: extern "C" fn(*mut c_void, *mut c_void),
+}
+
 /// We only support being started once, so we use a global context for the
 /// whole module. If we ever want to be started multiple times, we'd need a
 /// more object-oriented approach and allocate a context per object.
 /// (dd's `global_memalloc_ctx`.)
-static GLOBAL_MEMALLOC_CTX: MemallocContext =
-    MemallocContext::new(PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ);
+static GLOBAL_MEMALLOC_CTX: MemallocContext = MemallocContext::new(
+    PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+    Hooks {
+        malloc: memalloc_malloc,
+        calloc: memalloc_calloc,
+        realloc: memalloc_realloc,
+        free: memalloc_free,
+    },
+);
 
 /// dd's `global_memalloc_ctx_mem`: the context of the MEM-domain hooks.
 #[cfg(Py_3_12)]
-static GLOBAL_MEMALLOC_CTX_MEM: MemallocContext =
-    MemallocContext::new(PyMemAllocatorDomain::PYMEM_DOMAIN_MEM);
+static GLOBAL_MEMALLOC_CTX_MEM: MemallocContext = MemallocContext::new(
+    PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
+    Hooks {
+        malloc: memalloc_malloc_mem,
+        calloc: memalloc_calloc_mem,
+        realloc: memalloc_realloc_mem,
+        free: memalloc_free_mem,
+    },
+);
 
 /// dd's `memalloc_enabled`: between a successful [`memalloc_start`] and the
 /// next [`memalloc_stop`].
 static MEMALLOC_ENABLED: GilCell<bool> = GilCell::new(false);
 
 // dd's memalloc_mem_installed (true while the MEM-domain hooks are installed)
-// is the MEM context's tracked flag here: hooks can stay installed after a
+// is the MEM context's tracked_gil here: hooks can stay installed after a
 // stop (see the module docs).
 
 // Pyroscope patch: dd's memalloc_fork_handler_once_flag is not needed: the
@@ -151,40 +216,58 @@ static MEMALLOC_ENABLED: GilCell<bool> = GilCell::new(false);
 const PROBE_SIZE: usize = 64;
 
 impl MemallocContext {
-    const fn new(domain: PyMemAllocatorDomain) -> Self {
+    const fn new(domain: PyMemAllocatorDomain, hooks: Hooks) -> Self {
         Self {
             domain,
+            hooks,
             max_nframe: GilCell::new(0),
             saved_alloc: SavedAllocator::new(),
-            tracked: AtomicBool::new(false),
+            tracked_gil: AtomicPtr::new(ptr::null_mut()),
             chained: GilCell::new(false),
         }
     }
 
-    /// The `ctx` the hooks of this context are installed with, which
-    /// identifies them (see [`MemallocContext::is_hooks`]).
+    /// The `ctx` the hooks of this context are installed with. The hooks
+    /// ignore it; it identifies them (see [`MemallocContext::is_hooks`]).
     fn as_ctx(&'static self) -> *mut c_void {
         ptr::from_ref(self).cast_mut().cast()
     }
 
-    /// The context of a hook call.
-    ///
-    /// # Safety
-    ///
-    /// `ctx` comes from [`MemallocContext::as_ctx`]: it is the `ctx` that
-    /// [`MemallocContext::install`] installed the hooks with.
-    unsafe fn from_ctx(ctx: *mut c_void) -> &'static Self {
-        // SAFETY: see above; the contexts are statics.
-        unsafe { &*ctx.cast::<Self>().cast_const() }
-    }
-
-    /// Whether the domain is tracked. Otherwise the hooks only forward the
-    /// call (see the module docs).
+    /// Whether the calling thread's allocations are tracked: the domain is
+    /// tracked and, from Python 3.12, the thread holds the profiled GIL.
+    /// Otherwise the hooks only forward the call and touch no GIL-protected
+    /// state (see the module docs).
     #[inline(always)]
-    fn is_tracked(&self) -> bool {
-        // Relaxed: start and stop store it with the GIL held, which orders it
-        // for the hooks, which hold the GIL too.
-        self.tracked.load(Ordering::Relaxed)
+    fn tracks_calling_thread(&self) -> bool {
+        // Relaxed: start and stop store it with the profiled GIL held, which
+        // orders it for every thread that holds that GIL. Any other thread
+        // passes through whichever value it reads: null, or a GIL that is not
+        // its own.
+        let tracked_gil = self.tracked_gil.load(Ordering::Relaxed);
+        #[cfg(Py_3_12)]
+        {
+            if tracked_gil.is_null() {
+                return false;
+            }
+            // SAFETY: reads the calling thread's thread-local thread state
+            // pointer: no lock, no allocation, NULL while the thread has no
+            // attached thread state. (A plain call on the thread itself, not
+            // from a signal handler.)
+            let tstate = unsafe { pyo3::ffi::compat::PyThreadState_GetUnchecked() };
+            // An attached thread state holds its interpreter's GIL: CPython
+            // sets the thread-local after it takes the GIL and clears it
+            // before it drops it. The exception is a new interpreter on
+            // Python 3.12, whose first thread state is current before its
+            // GIL is set up: its `ceval.gil` is null until then, and is set
+            // to the shared GIL of a legacy subinterpreter right before
+            // `_PyEval_InitGIL` takes it, with no allocation in between.
+            //
+            // SAFETY: an attached thread state and its interpreter are alive
+            // while the thread runs.
+            !tstate.is_null() && unsafe { gil_of(tstate) } == tracked_gil
+        }
+        #[cfg(not(Py_3_12))]
+        !tracked_gil.is_null()
     }
 
     /// Track an allocation of `size` bytes at `ptr`, which the saved allocator
@@ -192,7 +275,7 @@ impl MemallocContext {
     ///
     /// # Safety
     ///
-    /// The calling thread holds the GIL, as an OBJ or MEM allocator hook does.
+    /// The calling thread holds the profiled GIL: [`Self::tracks_calling_thread`].
     unsafe fn track(&self, ptr: *mut c_void, size: usize) {
         // SAFETY: the GIL is held; the closure only copies the value.
         let max_nframe = unsafe { self.max_nframe.with(|max_nframe| *max_nframe) };
@@ -200,14 +283,14 @@ impl MemallocContext {
         unsafe { heap::memalloc_heap_track_invokes_cpython(max_nframe, ptr, size, self.domain) };
     }
 
-    /// The hooks of this context's domain.
+    /// The allocator that installs this context's hooks.
     fn hooks(&'static self) -> PyMemAllocatorEx {
         PyMemAllocatorEx {
             ctx: self.as_ctx(),
-            malloc: Some(memalloc_malloc),
-            calloc: Some(memalloc_calloc),
-            realloc: Some(memalloc_realloc),
-            free: Some(memalloc_free),
+            malloc: Some(self.hooks.malloc),
+            calloc: Some(self.hooks.calloc),
+            realloc: Some(self.hooks.realloc),
+            free: Some(self.hooks.free),
         }
     }
 
@@ -227,7 +310,7 @@ impl MemallocContext {
     /// installs the hooks over it. This never saves the hooks themselves, and
     /// reuses hooks that are still in the chain (see "Other allocator layers"
     /// in the module docs).
-    fn install(&'static self, py: Python<'_>) {
+    fn install(&'static self, py: Python<'_>, gil: *mut c_void) {
         let current = current_allocator(py, self.domain);
         if self.is_hooks(&current) {
             // On top: put back by a layer that saved them (or still there).
@@ -235,13 +318,14 @@ impl MemallocContext {
             // allocator below them. Saving them instead made them forward to
             // themselves forever (the restart hang).
             debug_assert!(self.saved_alloc.load().is_some());
-        } else if !self.chained.get(py) || !self.reaches_hooks(py) {
+        } else if !self.chained.get(py) || !self.reaches_hooks(py, gil) {
             // Not in the chain: save the current allocator and install the
             // hooks over it, as dd does.
             //
             // SAFETY: the GIL is held (the token), and this is the only
-            // writer. Hooks reached through a layer that just took them out
-            // read the published slot, not the one save writes.
+            // writer. Hooks still running on threads of other GILs, or
+            // reached through a layer that just took them out, read the
+            // published slot, not the one save writes.
             unsafe { self.saved_alloc.save(py, current) };
             let mut alloc = self.hooks();
             // SAFETY: `alloc` is a complete allocator; CPython copies it. The
@@ -253,23 +337,24 @@ impl MemallocContext {
         self.chained.set(py, true);
     }
 
-    /// Track the domain: from now on the hooks report to the heap tracker.
-    fn enable(&self) {
-        self.tracked.store(true, Ordering::Relaxed);
+    /// Track the domain: from now on the hooks of the threads that hold `gil`,
+    /// the profiled GIL, report to the heap tracker.
+    fn enable(&self, gil: *mut c_void) {
+        self.tracked_gil.store(gil, Ordering::Relaxed);
     }
 
     /// Whether the hooks, left in the chain below another layer by an earlier
     /// stop, still see the domain's allocations: that layer may have been
     /// taken out since by one below it, together with the hooks (see the
     /// module docs). One block is allocated and freed through the domain
-    /// while the hooks track; the heap tracker counts the
+    /// while the hooks track the calling thread; the heap tracker counts the
     /// bytes they see, with sampling suspended. A failed allocation proves
     /// nothing, and counts as seen: re-enabling hooks that nothing calls only
     /// loses samples, while installing them again under a layer that still
     /// calls them would make them forward to themselves.
-    fn reaches_hooks(&self, py: Python<'_>) -> bool {
+    fn reaches_hooks(&self, py: Python<'_>, gil: *mut c_void) -> bool {
         let mut allocated = true;
-        self.enable();
+        self.enable(gil);
         let seen = heap::memalloc_heap_count_bytes_no_sampling(py, || {
             // SAFETY: the GIL is held, and the block is freed with the
             // domain's allocator that allocated it.
@@ -304,17 +389,61 @@ impl MemallocContext {
         // start(). Never None: the hooks are only installed after a save.
         if let Some(mut restore) = self.saved_alloc.load() {
             // SAFETY: `restore` is the allocator below the hooks. The hooks
-            // stay valid for calls still in flight: the published slot is
-            // never cleared.
+            // stay valid for calls still in flight on threads of other GILs:
+            // the published slot is never cleared.
             unsafe { PyMem_SetAllocator(self.domain, &mut restore) };
             self.chained.set(py, false);
         }
     }
 
-    /// Pass every call through (see [`Self::is_tracked`]).
+    /// Pass every call through (see [`Self::tracks_calling_thread`]).
     fn disable(&self) {
-        self.tracked.store(false, Ordering::Relaxed);
+        self.tracked_gil.store(ptr::null_mut(), Ordering::Relaxed);
     }
+}
+
+/// The GIL of a thread state's interpreter (`tstate->interp->ceval.gil`):
+/// the interpreter's own, or the main interpreter's, which subinterpreters
+/// created without their own GIL share (PEP 684). Null before the
+/// interpreter's GIL is set up and after it is finalized.
+///
+/// # Safety
+///
+/// `tstate` is a live thread state.
+#[cfg(Py_3_12)]
+#[inline(always)]
+unsafe fn gil_of(tstate: *mut pyo3::ffi::PyThreadState) -> *mut c_void {
+    use pyroscope_python_offsets as layout;
+    // SAFETY: the offsets are checked against the target's headers at build
+    // time; a live thread state points to its live interpreter. The fields
+    // are only written while the interpreter is created and finalized.
+    unsafe {
+        let interp = tstate
+            .cast::<u8>()
+            .add(layout::THREAD_INTERP)
+            .cast::<*const u8>()
+            .read();
+        interp
+            .add(layout::INTERP_CEVAL_GIL)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+/// The GIL that the token's thread holds, which [`memalloc_start`] makes the
+/// profiled GIL.
+#[cfg(Py_3_12)]
+fn calling_thread_gil(_py: Python<'_>) -> *mut c_void {
+    // SAFETY: the token proves an attached thread state.
+    unsafe { gil_of(pyo3::ffi::PyThreadState_Get()) }
+}
+
+/// Python 3.11 has one GIL, which every interpreter shares, and the hooks
+/// only test the tracked GIL for null: any other value marks a tracked
+/// domain.
+#[cfg(not(Py_3_12))]
+fn calling_thread_gil(_py: Python<'_>) -> *mut c_void {
+    ptr::NonNull::dangling().as_ptr()
 }
 
 /// The current allocator of `domain`.
@@ -367,6 +496,11 @@ unsafe fn domain_free(domain: PyMemAllocatorDomain, block: *mut c_void) {
 /// disjoint memory locations, so no data race exists on the struct fields
 /// themselves.
 ///
+/// That still assumes that no hook copies a slot across two saves. On the
+/// threads of the profiled GIL, which start holds, none does. Hooks on
+/// threads of other GILs (from 3.12) run at any time, and one that stalls
+/// between its load of `published` and its copy for two start/stop cycles
+/// would read a slot while it is written; as in dd, that is not guarded.
 /// (Saves only happen while the hooks are out of the chain: see
 /// `MemallocContext::install`.)
 ///
@@ -415,7 +549,9 @@ impl SavedAllocator {
     ///
     /// # Safety
     ///
-    /// This is the only writer (the token's GIL serializes the callers).
+    /// This is the only writer (the token's GIL serializes the callers), and
+    /// no hook still copies the slot that is not published (see the type
+    /// docs).
     unsafe fn save(&self, py: Python<'_>, alloc: PyMemAllocatorEx) {
         let slot = self.slot.get(py);
         self.slot.set(py, 1 - slot);
@@ -436,8 +572,54 @@ impl SavedAllocator {
     }
 }
 
-/// dd's `memalloc_free` (and `memalloc_free_mem`).
-extern "C" fn memalloc_free(ctx: *mut c_void, ptr: *mut c_void) {
+/// Defines the hook functions of one domain, which find their context
+/// statically: dd's `memalloc_malloc`, `memalloc_calloc`, `memalloc_realloc`
+/// and `memalloc_free` for the OBJ domain, and their `_mem` copies for the
+/// MEM domain.
+///
+/// Pyroscope deviation: the hooks ignore their `ctx` argument, which dd's
+/// read. A thread of another GIL that allocates while start or stop installs
+/// an allocator can call a hook with the previous allocator's `ctx` (see the
+/// module docs); with its context fixed, the hook still finds its saved
+/// allocator. The installed `ctx` is the context all the same, which
+/// identifies the hooks ([`MemallocContext::is_hooks`]).
+macro_rules! domain_hooks {
+    ($context:ident: $malloc:ident, $calloc:ident, $realloc:ident, $free:ident) => {
+        extern "C" fn $malloc(_ctx: *mut c_void, size: usize) -> *mut c_void {
+            memalloc_alloc(&$context, false, 1, size)
+        }
+
+        extern "C" fn $calloc(_ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
+            memalloc_alloc(&$context, true, nelem, elsize)
+        }
+
+        extern "C" fn $realloc(
+            _ctx: *mut c_void,
+            ptr: *mut c_void,
+            new_size: usize,
+        ) -> *mut c_void {
+            memalloc_realloc_in(&$context, ptr, new_size)
+        }
+
+        extern "C" fn $free(_ctx: *mut c_void, ptr: *mut c_void) {
+            memalloc_free_in(&$context, ptr)
+        }
+    };
+}
+
+domain_hooks!(GLOBAL_MEMALLOC_CTX: memalloc_malloc, memalloc_calloc, memalloc_realloc, memalloc_free);
+#[cfg(Py_3_12)]
+domain_hooks!(
+    GLOBAL_MEMALLOC_CTX_MEM: memalloc_malloc_mem,
+    memalloc_calloc_mem,
+    memalloc_realloc_mem,
+    memalloc_free_mem
+);
+
+/// dd's `memalloc_free` (and `memalloc_free_mem`): the free hook of the
+/// domain of `memalloc_ctx`.
+#[inline(always)]
+fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
@@ -451,8 +633,6 @@ extern "C" fn memalloc_free(ctx: *mut c_void, ptr: *mut c_void) {
         reentrant::abort_free_reentry();
     }
 
-    // SAFETY: CPython calls the hook with the ctx it was installed with.
-    let memalloc_ctx = unsafe { MemallocContext::from_ctx(ctx) };
     // Load atomically so we see a consistent slot written by start() even if
     // a concurrent restart is in progress. A NULL guard matches alloc and
     // realloc: leaking is safer than crashing through a torn pointer.
@@ -462,19 +642,24 @@ extern "C" fn memalloc_free(ctx: *mut c_void, ptr: *mut c_void) {
     let Some(free) = alloc.free else {
         return;
     };
-    if memalloc_ctx.is_tracked() {
-        // SAFETY: the OBJ and MEM allocators are called with the GIL held.
+    if memalloc_ctx.tracks_calling_thread() {
+        // SAFETY: the calling thread holds the profiled GIL.
         unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    } else {
+        note_untracked_free(memalloc_ctx);
     }
     free(alloc.ctx, ptr);
 }
 
 /// dd's `memalloc_alloc` (and `memalloc_alloc_mem`): the malloc and calloc
-/// hooks.
-fn memalloc_alloc(use_calloc: bool, ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
-    // SAFETY: CPython calls the hooks with the ctx they were installed with.
-    let memalloc_ctx = unsafe { MemallocContext::from_ctx(ctx) };
-
+/// hooks of the domain of `memalloc_ctx`.
+#[inline(always)]
+fn memalloc_alloc(
+    memalloc_ctx: &'static MemallocContext,
+    use_calloc: bool,
+    nelem: usize,
+    elsize: usize,
+) -> *mut c_void {
     // Load the saved allocator atomically. `published` points into a two-slot
     // buffer; start() always writes to the slot that no in-flight hook from
     // the previous cycle is reading, so the struct copy below is
@@ -498,28 +683,22 @@ fn memalloc_alloc(use_calloc: bool, ctx: *mut c_void, nelem: usize, elsize: usiz
         malloc(alloc.ctx, size)
     };
 
-    if !ptr.is_null() && memalloc_ctx.is_tracked() {
-        // SAFETY: the OBJ and MEM allocators are called with the GIL held.
+    if !ptr.is_null() && memalloc_ctx.tracks_calling_thread() {
+        // SAFETY: the calling thread holds the profiled GIL.
         unsafe { memalloc_ctx.track(ptr, size) };
     }
 
     ptr
 }
 
-/// dd's `memalloc_malloc` (and `memalloc_malloc_mem`).
-extern "C" fn memalloc_malloc(ctx: *mut c_void, size: usize) -> *mut c_void {
-    memalloc_alloc(false, ctx, 1, size)
-}
-
-/// dd's `memalloc_calloc` (and `memalloc_calloc_mem`).
-extern "C" fn memalloc_calloc(ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
-    memalloc_alloc(true, ctx, nelem, elsize)
-}
-
-/// dd's `memalloc_realloc` (and `memalloc_realloc_mem`).
-extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usize) -> *mut c_void {
-    // SAFETY: CPython calls the hook with the ctx it was installed with.
-    let memalloc_ctx = unsafe { MemallocContext::from_ctx(ctx) };
+/// dd's `memalloc_realloc` (and `memalloc_realloc_mem`): the realloc hook of
+/// the domain of `memalloc_ctx`.
+#[inline(always)]
+fn memalloc_realloc_in(
+    memalloc_ctx: &'static MemallocContext,
+    ptr: *mut c_void,
+    new_size: usize,
+) -> *mut c_void {
     // Load atomically — same two-slot scheme as memalloc_alloc.
     let Some(alloc) = memalloc_ctx.saved_alloc.load() else {
         return ptr::null_mut();
@@ -529,15 +708,19 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
     };
     let ptr2 = realloc(alloc.ctx, ptr, new_size);
     // The GIL is held here since we're using PYMEM_DOMAIN_OBJ (or
-    // PYMEM_DOMAIN_MEM).
+    // PYMEM_DOMAIN_MEM). (Pyroscope: the profiled GIL, which the check below
+    // makes sure of; see the module docs.)
     // TODO(dsn): With Python free-threading, allocators must be thread-safe
     // even for non-RAW domains. We may need to add synchronization here in the
     // future to avoid races between realloc and untrack. (Free-threaded
     // CPython is unsupported here.)
-    if !memalloc_ctx.is_tracked() {
+    if !memalloc_ctx.tracks_calling_thread() {
+        if !ptr.is_null() {
+            note_untracked_free(memalloc_ctx);
+        }
         return ptr2;
     }
-    // SAFETY (both branches): the GIL is held.
+    // SAFETY (both branches): the calling thread holds the profiled GIL.
     if !ptr2.is_null() {
         unsafe {
             heap::memalloc_heap_untrack_no_cpython(ptr);
@@ -554,6 +737,20 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
     }
 
     ptr2
+}
+
+/// A hook let a free (or the realloc) of a block through without untracking
+/// it. Debug builds tell the heap tracker if that happened while the domain
+/// was tracked: the block may be one that a profiled thread allocated (see
+/// "Stale entries" in [`heap`]'s module docs).
+#[inline(always)]
+fn note_untracked_free(memalloc_ctx: &MemallocContext) {
+    #[cfg(debug_assertions)]
+    if !memalloc_ctx.tracked_gil.load(Ordering::Relaxed).is_null() {
+        heap::note_untracked_free();
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = memalloc_ctx;
 }
 
 /// dd's `memalloc_start`: create the heap tracker and install the allocator
@@ -609,22 +806,24 @@ pub(crate) fn memalloc_start(
         return Err(PyRuntimeError::new_err("failed to initialize heap tracker"));
     }
 
-    // Pyroscope: both domains are installed before either is tracked, so
-    // that a probe of one counts no allocation of the other.
-    GLOBAL_MEMALLOC_CTX.install(py);
+    // Pyroscope: the profiled GIL (see the module docs). Both domains are
+    // installed before either is tracked, so that a probe of one counts no
+    // allocation of the other.
+    let gil = calling_thread_gil(py);
+    GLOBAL_MEMALLOC_CTX.install(py, gil);
 
     #[cfg(Py_3_12)]
     if enable_mem_domain {
         GLOBAL_MEMALLOC_CTX_MEM.max_nframe.set(py, max_nframe);
-        GLOBAL_MEMALLOC_CTX_MEM.install(py);
-        GLOBAL_MEMALLOC_CTX_MEM.enable();
+        GLOBAL_MEMALLOC_CTX_MEM.install(py, gil);
+        GLOBAL_MEMALLOC_CTX_MEM.enable(gil);
     }
     // MEM-domain hooks are only installed on Python 3.12+ (see the module
     // docs).
     #[cfg(not(Py_3_12))]
     let _ = enable_mem_domain;
 
-    GLOBAL_MEMALLOC_CTX.enable();
+    GLOBAL_MEMALLOC_CTX.enable(gil);
 
     MEMALLOC_ENABLED.set(py, true);
 
@@ -646,8 +845,8 @@ pub(crate) fn memalloc_stop(py: Python<'_>) {
     // this.
     GLOBAL_MEMALLOC_CTX.uninstall(py);
     // Pyroscope patch: deliberately leave each domain's published allocator
-    // pointing at the valid saved allocator: hooks still in the chain keep
-    // forwarding to it.
+    // pointing at the valid saved allocator: hooks still in the chain, and
+    // calls still in flight on threads of other GILs, keep forwarding to it.
     // Nulling it would make an in-flight memalloc_free load NULL and
     // fast-exit without delegating to the underlying free, leaking that
     // allocation.
@@ -677,6 +876,7 @@ pub(crate) fn memalloc_heap_py(py: Python<'_>) {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use std::cell::Cell;
     use std::ffi::{CStr, c_void};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -880,11 +1080,21 @@ def track_site(size):
     /// frees it and returns NULL.
     static FAILING: AtomicUsize = AtomicUsize::new(0);
 
+    thread_local! {
+        /// `fake_malloc` and `fake_free` use libc on this thread, which needs
+        /// no thread state (CPython's allocator does from 3.12).
+        static LIBC: Cell<bool> = const { Cell::new(false) };
+    }
+
     fn real_obj() -> PyMemAllocatorEx {
         REAL_OBJ.load().unwrap()
     }
 
     extern "C" fn fake_malloc(_ctx: *mut c_void, size: usize) -> *mut c_void {
+        if LIBC.get() {
+            // SAFETY: plain libc malloc.
+            return unsafe { libc::malloc(size) };
+        }
         let real = real_obj();
         real.malloc.unwrap()(real.ctx, size)
     }
@@ -908,6 +1118,11 @@ def track_site(size):
     }
 
     extern "C" fn fake_free(_ctx: *mut c_void, ptr: *mut c_void) {
+        if LIBC.get() {
+            // SAFETY: a block of fake_malloc in LIBC mode.
+            unsafe { libc::free(ptr) };
+            return;
+        }
         let real = real_obj();
         real.free.unwrap()(real.ctx, ptr);
     }
@@ -1325,6 +1540,244 @@ def track_site(size):
             assert_eq!(alloc_and_free(&module), tracked());
             memalloc_stop(py);
             assert_eq!(allocators(), untraced);
+        });
+    }
+
+    /// The subinterpreter code of
+    /// `hooks_track_only_the_threads_of_the_profiled_gil`.
+    #[cfg(Py_3_12)]
+    const LEGACY_FILE: &CStr = c"legacy_interpreter.py";
+    #[cfg(Py_3_12)]
+    const LEGACY_DEF: &CStr = c"def legacy_leaf():
+    # The only allocation of the calls below.
+    bytes(1000)
+";
+    /// The calls, at line 5 of the same file.
+    #[cfg(Py_3_12)]
+    const LEGACY_CALLS: &CStr = c"\n\n\n
+legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf()
+";
+    #[cfg(Py_3_12)]
+    const OWN_GIL_FILE: &CStr = c"own_gil_interpreter.py";
+    #[cfg(Py_3_12)]
+    const OWN_GIL_SOURCE: &CStr = c"def own_gil_leaf():
+    bytes(1000)
+    [None] * 100
+for _ in range(20000):
+    own_gil_leaf()
+";
+
+    /// A new subinterpreter, on a thread without a thread state. Returns its
+    /// thread state, which holds the GIL the interpreter uses.
+    ///
+    /// # Safety
+    ///
+    /// Python is initialized, and the calling thread has no thread state.
+    #[cfg(Py_3_12)]
+    unsafe fn new_interpreter(config: &ffi::PyInterpreterConfig) -> *mut ffi::PyThreadState {
+        let mut tstate = ptr::null_mut();
+        // SAFETY: see above; without a thread state, CPython copies the main
+        // interpreter's configuration.
+        let status = unsafe { ffi::Py_NewInterpreterFromConfig(&mut tstate, config) };
+        assert_eq!(unsafe { ffi::PyStatus_Exception(status) }, 0);
+        tstate
+    }
+
+    /// Runs `source` as the code of `file` with `globals`.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread's thread state is attached, and `globals` is a dict
+    /// of its interpreter.
+    #[cfg(Py_3_12)]
+    unsafe fn run_code(source: &CStr, file: &CStr, globals: *mut ffi::PyObject) {
+        // SAFETY: see above.
+        unsafe {
+            let code = ffi::Py_CompileString(source.as_ptr(), file.as_ptr(), ffi::Py_file_input);
+            let result = if code.is_null() {
+                code
+            } else {
+                ffi::PyEval_EvalCode(code, globals, globals)
+            };
+            if result.is_null() {
+                ffi::PyErr_Print();
+                panic!("{file:?} failed");
+            }
+            ffi::Py_DecRef(result);
+            ffi::Py_DecRef(code);
+        }
+    }
+
+    /// Pyroscope deviation ("Threads and GILs" in the module docs): from
+    /// Python 3.12, the hooks track the threads that hold the profiled GIL,
+    /// and pass the others through. A legacy subinterpreter, which shares
+    /// the main interpreter's GIL (as `mod_wsgi` creates), is profiled like
+    /// the main interpreter; subinterpreters with their own GIL are not, and
+    /// their allocations, in parallel with the main interpreter's, no longer
+    /// corrupt the heap tracker (dd's hooks aborted with "double free or
+    /// corruption"). Runs in a child process: a subinterpreter changes
+    /// process-wide state (it disables `PyGILState_Check`), and a regression
+    /// crashes.
+    #[cfg(Py_3_12)]
+    #[test]
+    fn hooks_track_only_the_threads_of_the_profiled_gil() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        if !in_child_process(
+            "memory::alloc::tests::hooks_track_only_the_threads_of_the_profiled_gil",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        static OWN_GIL_DONE: AtomicUsize = AtomicUsize::new(0);
+        const OWN_GIL_INTERPRETERS: usize = 3;
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let _cleanup = Cleanup::new();
+            let size: i64 = py
+                .eval(c"__import__('sys').getsizeof(bytes(1000))", None, None)
+                .unwrap()
+                .extract()
+                .unwrap();
+            let file = |file: &CStr| file.to_str().unwrap().to_owned();
+            let in_file = |file: &str, samples: &[Sample]| -> Vec<Sample> {
+                samples
+                    .iter()
+                    .filter(|(stack, _)| stack.iter().any(|(_, f, _)| f == file))
+                    .cloned()
+                    .collect()
+            };
+
+            // A legacy subinterpreter defines its function before the start,
+            // and calls it after.
+            let (defined_tx, defined) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel();
+            // SAFETY (the thread): a new thread has no thread state;
+            // LEGACY_* run in the new interpreter, which the thread state
+            // attaches, and the thread ends it (detaching it) when done.
+            let legacy = std::thread::spawn(move || unsafe {
+                let tstate = new_interpreter(&ffi::_PyInterpreterConfig_LEGACY_INIT);
+                let globals = ffi::PyDict_New();
+                run_code(LEGACY_DEF, LEGACY_FILE, globals);
+                let detached = ffi::PyEval_SaveThread();
+                defined_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                ffi::PyEval_RestoreThread(detached);
+                run_code(LEGACY_CALLS, LEGACY_FILE, globals);
+                ffi::Py_DecRef(globals);
+                ffi::Py_EndInterpreter(tstate);
+            });
+            py.detach(move || defined.recv().unwrap());
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            go.send(()).unwrap();
+            py.detach(|| legacy.join().unwrap());
+            let samples = take_samples();
+            let legacy_file = file(LEGACY_FILE);
+            let legacy_stack = vec![
+                ("<module>".to_owned(), legacy_file.clone(), 5),
+                ("legacy_leaf".to_owned(), legacy_file.clone(), 3),
+            ];
+            assert_eq!(
+                in_file(&legacy_file, &samples),
+                [(legacy_stack, vec![10, 10 * size, 0, 0])],
+                "{samples:#?}"
+            );
+
+            // Subinterpreters with their own GIL allocate while the main
+            // interpreter does.
+            let (created_tx, created) = mpsc::channel();
+            let own_gil: Vec<_> = (0..OWN_GIL_INTERPRETERS)
+                .map(|_| {
+                    let created_tx = created_tx.clone();
+                    // SAFETY: as for the legacy subinterpreter.
+                    std::thread::spawn(move || unsafe {
+                        let tstate = new_interpreter(&ffi::_PyInterpreterConfig_INIT);
+                        created_tx.send(()).unwrap();
+                        let globals = ffi::PyDict_New();
+                        run_code(OWN_GIL_SOURCE, OWN_GIL_FILE, globals);
+                        ffi::Py_DecRef(globals);
+                        ffi::Py_EndInterpreter(tstate);
+                        OWN_GIL_DONE.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            py.detach(move || {
+                for _ in 0..OWN_GIL_INTERPRETERS {
+                    created.recv().unwrap();
+                }
+            });
+            let mut calls = 0;
+            while OWN_GIL_DONE.load(Ordering::SeqCst) < OWN_GIL_INTERPRETERS {
+                call(&module, "obj_malloc_site", &[1000]);
+                call(&module, "obj_free_site", &[]);
+                calls += 1;
+            }
+            py.detach(|| own_gil.into_iter().for_each(|t| t.join().unwrap()));
+            let samples = take_samples();
+            // Nothing of theirs is sampled, and every allocation of the main
+            // interpreter is.
+            assert_eq!(in_file(&file(OWN_GIL_FILE), &samples), [], "{samples:#?}");
+            assert_eq!(
+                in_file(FILENAME, &samples),
+                [(
+                    vec![site("obj_malloc_site", 2)],
+                    vec![calls, 1000 * calls, 0, 0]
+                )],
+                "{samples:#?}"
+            );
+        });
+    }
+
+    /// From Python 3.12, the hooks of a thread without a thread state pass
+    /// the call through without touching the profiler's state (the hooks of
+    /// 3.11 only skip the sample, see
+    /// `heap::memalloc_heap_track_invokes_cpython`). Such a call breaks the
+    /// contract of the OBJ domain; CPython's own allocator would crash
+    /// without a thread state, so `fake_*` serve this one from libc. Runs in
+    /// a child process: a regression crashes.
+    #[cfg(Py_3_12)]
+    #[test]
+    fn hooks_pass_through_threads_without_a_thread_state() {
+        if !in_child_process(
+            "memory::alloc::tests::hooks_pass_through_threads_without_a_thread_state",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let _cleanup = Cleanup::with_fake_obj_allocator(py);
+            memalloc_start(py, 128, 0, true).unwrap();
+            // SAFETY (the blocks): the GIL is held, and each block is freed
+            // once, with the allocator that allocated it.
+            let tracked = unsafe { ffi::PyObject_Malloc(1000) };
+            assert!(heap::memalloc_heap_is_tracked(py, tracked));
+            unsafe { ffi::PyObject_Free(tracked) };
+            assert!(!heap::memalloc_heap_is_tracked(py, tracked));
+
+            // A thread without a thread state, while this one holds the GIL.
+            let detached = |f: fn(usize) -> usize, block: usize| {
+                std::thread::spawn(move || {
+                    LIBC.set(true);
+                    f(block)
+                })
+                .join()
+                .unwrap()
+            };
+            let block = detached(|_| unsafe { ffi::PyObject_Malloc(1000) } as usize, 0);
+            assert_ne!(block, 0);
+            assert!(!heap::memalloc_heap_is_tracked(py, block as *mut c_void));
+            detached(
+                |block| {
+                    unsafe { ffi::PyObject_Free(block as *mut c_void) };
+                    0
+                },
+                block,
+            );
+            take_samples();
         });
     }
 

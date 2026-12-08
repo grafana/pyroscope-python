@@ -63,11 +63,13 @@ pub fn start(py: Python<'_>, config: &Config) -> PyResult<()> {
 /// Uninstalls the allocator hooks, deletes the heap tracker, and discards the
 /// samples buffered for the next memory profile.
 ///
-/// Every hook runs with the GIL held and `stop()` itself holds the GIL, so no
-/// hook can be mid-push when the samples are discarded. Without that, samples
-/// buffered by a stopped session (or inherited from the parent after fork,
-/// since the fork-child handler also goes through `stop()`) would leak into
-/// the next session's first profile.
+/// Every hook that pushes a sample holds the profiled GIL (the hooks of
+/// threads that do not hold it only forward the call, see the module docs of
+/// `alloc`) and `stop()` itself holds that GIL, so no hook can be mid-push
+/// when the samples are discarded. Without that, samples buffered by a
+/// stopped session (or inherited from the parent after fork, since the
+/// fork-child handler also goes through `stop()`) would leak into the next
+/// session's first profile.
 ///
 /// Interned strings are deliberately *not* dropped here: the table in
 /// `crate::encode::interner` is shared by every profiler and cleared by

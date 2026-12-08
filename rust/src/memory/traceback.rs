@@ -16,7 +16,7 @@
 //! at a time and never nested, and only allocate with the Rust allocator (libc
 //! `malloc`), which never re-enters the Python allocator hooks.
 
-use pyo3::ffi::PyMemAllocatorDomain;
+use pyo3::ffi::{PyMemAllocatorDomain, PyThreadState};
 
 use super::frame;
 use crate::encode::interner;
@@ -158,12 +158,13 @@ impl Traceback {
     /// # Safety
     ///
     /// As for [`Traceback::init_sample`], unless `max_nframe` is 0: then no
-    /// frame is read.
+    /// frame is read and `tstate` is not used.
     pub(crate) unsafe fn new(
         size: usize,
         weighted_size: usize,
         max_nframe: u16,
         domain: PyMemAllocatorDomain,
+        tstate: *mut PyThreadState,
     ) -> Self {
         let mut tb = Self {
             sample: Sample::new(max_nframe.into()),
@@ -172,7 +173,7 @@ impl Traceback {
             return tb;
         }
         // SAFETY: see above.
-        unsafe { tb.init_sample(size, weighted_size, max_nframe, domain) };
+        unsafe { tb.init_sample(size, weighted_size, max_nframe, domain, tstate) };
         tb
     }
 
@@ -182,15 +183,20 @@ impl Traceback {
     /// CPython struct reads to avoid allocator reentry from refcount churn
     /// while still collecting Python frames.
     ///
+    /// Pyroscope: the frames are those of `tstate`, which the caller looked up
+    /// (dd calls `PyThreadState_Get` in `push_stacktrace_to_sample_no_refcount`).
+    ///
     /// # Safety
     ///
-    /// The calling thread holds the GIL, as the allocator hooks do.
+    /// The calling thread holds the GIL, as the allocator hooks that sample do,
+    /// and `tstate` is its attached thread state.
     pub(crate) unsafe fn init_sample(
         &mut self,
         size: usize,
         weighted_size: usize,
         max_nframe: u16,
         domain: PyMemAllocatorDomain,
+        tstate: *mut PyThreadState,
     ) {
         self.sample
             .push_alloc(weighted_size, alloc_count(size, weighted_size));
@@ -203,7 +209,7 @@ impl Traceback {
         // PyThread_get_thread_ident / PyThread_get_thread_native_id calls had
         // no effect.
         // SAFETY: see above.
-        unsafe { push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe) };
+        unsafe { push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe, tstate) };
     }
 }
 
@@ -232,25 +238,21 @@ pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
 /// By reading frame pointers directly (borrowed references, no refcount
 /// change) we eliminate that risk and reduce per-frame overhead.
 ///
+/// Pyroscope: walks `tstate`. dd looks it up with `PyThreadState_Get` here,
+/// and pushes a `<no thread state>` frame if it is NULL, which cannot happen
+/// (`PyThreadState_Get` fails fatally then, and on 3.11 dd's caller already
+/// dereferenced it to disable the GC). The heap tracker skips the sample
+/// instead (see `heap::memalloc_heap_track_invokes_cpython`).
+///
 /// # Safety
 ///
-/// The calling thread holds the GIL: the frames are read directly.
-unsafe fn push_stacktrace_to_sample_no_refcount(sample: &mut Sample, max_nframe: u16) {
-    // SAFETY: PyThreadState_Get, which dd calls, only loads the calling
-    // thread's state (from _PyRuntime on 3.11, from libpython's thread-local
-    // _Py_tss_tstate on 3.12+): no allocation, no lock, no Python object is
-    // touched. The thread holds the GIL in the allocator hook, so it has an
-    // attached thread state, whose thread-local it wrote when it attached.
-    // (This is a normal call on the thread itself, not a signal handler, so
-    // the signal sampler's TLS restrictions do not apply.) Without a thread
-    // state, PyThreadState_Get fails fatally rather than return NULL; the NULL
-    // check below is dd's.
-    let tstate = unsafe { pyo3::ffi::PyThreadState_Get() };
-    if tstate.is_null() {
-        sample.push_frame("<no thread state>", "<unknown>", 0);
-        return;
-    }
-
+/// The calling thread holds the GIL, and `tstate` is its attached thread
+/// state.
+unsafe fn push_stacktrace_to_sample_no_refcount(
+    sample: &mut Sample,
+    max_nframe: u16,
+    tstate: *mut PyThreadState,
+) {
     // SAFETY (here and in the loop): the GIL is held and tstate is this
     // thread's, so every frame reached from it is on the current thread's
     // frame chain and keeps its code object alive; see the frame module docs.

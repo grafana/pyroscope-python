@@ -60,7 +60,10 @@
 //! # State and critical sections
 //!
 //! dd's `heap_tracker_t::instance` is [`HEAP_TRACKER`], a [`GilCell`]: the
-//! GIL protects it, as in dd, and there is no lock on the hot path. dd names
+//! GIL protects it, as in dd, and there is no lock on the hot path. (The
+//! profiled GIL: the allocator hooks only call in here on threads that hold
+//! the GIL of the interpreter that started the profiler, see the module docs
+//! of [`super::alloc`].) dd names
 //! every function after whether it may call into CPython: `_no_cpython`
 //! functions must not (no Python API that can run Python code or the garbage
 //! collector, no allocation or free with the Python allocator, no GIL
@@ -73,12 +76,30 @@
 //! `instance`. Traceback collection reads frames directly and exporting only
 //! takes the Rust string table and profile builder locks; Rust allocates with
 //! libc `malloc`, which does not call the hooks.
+//!
+//! # Stale entries
+//!
+//! Pyroscope: the allocator hooks of a thread that does not hold the profiled
+//! GIL (from Python 3.12, one of a subinterpreter with its own GIL; or a
+//! thread without a thread state) neither track nor untrack. A tracked block
+//! that such a thread frees therefore stays in the map: it is counted as live
+//! until its address is sampled again, which replaces the entry, or the
+//! profiler stops. With CPython's default allocator such a free is itself
+//! wrong for small blocks (each interpreter with its own GIL has its own
+//! obmalloc state, from 3.12), and CPython frees objects in the interpreter
+//! that owns them; so this takes large blocks (which pymalloc serves from the
+//! raw allocator) or `PYTHONMALLOC=malloc`, and code that passes blocks
+//! between interpreters. dd asserts in debug builds that a sampled address is
+//! not tracked yet; that assertion accepts a replaced entry once a hook let
+//! such a free through (`note_untracked_free`).
 
 use std::ffi::c_void;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hashbrown::HashMap;
 use pyo3::Python;
-use pyo3::ffi::PyMemAllocatorDomain;
+use pyo3::ffi::{PyMemAllocatorDomain, PyThreadState};
 
 use super::gil_cell::GilCell;
 use super::random::{ExponentialDistribution, MinstdRand};
@@ -193,9 +214,12 @@ impl HeapTracker {
 
         // This should always be a new insertion. If not, we failed to properly
         // untrack a previous allocation. (dd asserts this in debug builds
-        // only, as here; release builds keep the new traceback.)
-        debug_assert!(
-            previous.is_none(),
+        // only, as here; release builds keep the new traceback.) Pyroscope:
+        // unless a hook let a free through untracked, which leaves the entry
+        // of a block that was freed (see "Stale entries" in the module docs).
+        #[cfg(debug_assertions)]
+        assert!(
+            previous.is_none() || UNTRACKED_FREES.load(Ordering::Relaxed),
             "add_sample: found existing entry for key that should have been removed"
         );
         drop(previous);
@@ -353,24 +377,27 @@ fn next_sample_size_no_cpython(rng: &mut MinstdRand, sample_size: u32) -> u32 {
 ///
 /// # Safety
 ///
-/// The calling thread holds the GIL, and no reference into [`HEAP_TRACKER`]
-/// is alive.
+/// The calling thread holds the GIL, `tstate` is its attached thread state,
+/// and no reference into [`HEAP_TRACKER`] is alive.
 unsafe fn with_alloc_data_invokes_cpython(
     pooled: Option<Box<Traceback>>,
     size: usize,
     weighted_size: usize,
     max_nframe: u16,
     domain: PyMemAllocatorDomain,
+    tstate: *mut PyThreadState,
 ) -> Box<Traceback> {
-    // SAFETY (both): the GIL is held.
+    // SAFETY (both): see above.
     match pooled {
         Some(mut tb) => {
             // Initialize it with the new allocation data.
-            unsafe { tb.init_sample(size, weighted_size, max_nframe, domain) };
+            unsafe { tb.init_sample(size, weighted_size, max_nframe, domain, tstate) };
             tb
         }
         // Pool is empty, create a new traceback.
-        None => Box::new(unsafe { Traceback::new(size, weighted_size, max_nframe, domain) }),
+        None => {
+            Box::new(unsafe { Traceback::new(size, weighted_size, max_nframe, domain, tstate) })
+        }
     }
 }
 
@@ -409,11 +436,30 @@ pub(crate) fn memalloc_heap_postfork_child(_py: Python<'_>) {
     }
 }
 
-// The heap tracker API of dd's _memalloc_heap.h. All of it needs the GIL.
-// memalloc_start / memalloc_stop / memalloc_heap_py (super::alloc) hold the
-// token and pass it, as the fork handler does to memalloc_heap_postfork_child
-// above. The allocator hooks of the OBJ and MEM domains hold the GIL without
-// a token, so the two functions they call (untrack and track) are unsafe.
+// The heap tracker API of dd's _memalloc_heap.h. All of it needs the GIL
+// (the profiled one, see the module docs). memalloc_start / memalloc_stop /
+// memalloc_heap_py (super::alloc) hold the token and pass it, as the fork
+// handler does to memalloc_heap_postfork_child above. The allocator hooks of
+// the OBJ and MEM domains hold the GIL without a token (they check that they
+// do), so the two functions they call (untrack and track) are unsafe.
+
+/// Debug builds: an allocator hook let a free or realloc through without
+/// untracking its block while the profiler was tracking, because the calling
+/// thread does not hold the profiled GIL (see "Stale entries" in the module
+/// docs). Reset when a tracker is created: the entries of the previous one
+/// are gone.
+#[cfg(debug_assertions)]
+static UNTRACKED_FREES: AtomicBool = AtomicBool::new(false);
+
+/// Debug builds: called by the allocator hooks of any thread (see
+/// [`UNTRACKED_FREES`]).
+#[cfg(debug_assertions)]
+pub(crate) fn note_untracked_free() {
+    // Relaxed: the free that follows hands the address back to a profiled
+    // thread only through the allocator's own synchronization, which orders
+    // this store before that thread's load.
+    UNTRACKED_FREES.store(true, Ordering::Relaxed);
+}
 
 /// dd's `memalloc_heap_tracker_init_no_cpython`: create the heap tracker,
 /// unless it exists. Returns whether it did.
@@ -426,6 +472,8 @@ pub(crate) fn memalloc_heap_tracker_init_no_cpython(_py: Python<'_>, sample_size
         HEAP_TRACKER.with(|instance| {
             if instance.is_none() {
                 *instance = Some(HeapTracker::new(sample_size));
+                #[cfg(debug_assertions)]
+                UNTRACKED_FREES.store(false, Ordering::Relaxed);
                 true
             } else {
                 false
@@ -483,12 +531,27 @@ pub(crate) fn memalloc_heap_count_bytes_no_sampling(_py: Python<'_>, probe: impl
     }
 }
 
+/// Test hook: whether the allocation at `ptr` is tracked.
+#[cfg(all(test, Py_3_12, not(miri)))]
+pub(crate) fn memalloc_heap_is_tracked(_py: Python<'_>, ptr: *mut c_void) -> bool {
+    // SAFETY: the token proves that the GIL is held; the lookup makes no
+    // CPython call.
+    unsafe {
+        HEAP_TRACKER.with(|instance| {
+            instance
+                .as_ref()
+                .is_some_and(|tracker| tracker.tracked(ptr as usize).is_some())
+        })
+    }
+}
+
 /// dd's `memalloc_heap_untrack_no_cpython`: stop tracking the allocation at
 /// `ptr`, if it is tracked.
 ///
 /// # Safety
 ///
-/// The calling thread holds the GIL.
+/// The calling thread holds the profiled GIL (see the module docs of
+/// [`super::alloc`]).
 pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
     // SAFETY: the caller holds the GIL; untrack_no_cpython makes no CPython
     // call.
@@ -506,8 +569,9 @@ pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
 ///
 /// # Safety
 ///
-/// The calling thread holds the GIL, and no reference into GIL-protected
-/// state of the memory profiler is alive (this may collect a traceback).
+/// The calling thread holds the profiled GIL (see the module docs of
+/// [`super::alloc`]), and no reference into GIL-protected state of the memory
+/// profiler is alive (this may collect a traceback).
 pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
     max_nframe: u16,
     ptr: *mut c_void,
@@ -522,6 +586,27 @@ pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
     }) else {
         return;
     };
+
+    // Pyroscope: skip the sample without an attached thread state. From
+    // Python 3.12 the hooks already pass such a thread through (see
+    // super::alloc). On 3.11 they do not check, to keep the hot path free of
+    // the call, and a caller that breaks the GIL contract while no thread
+    // holds the GIL gets here: PyObject_Malloc through ctypes (which releases
+    // the GIL) with a sample size of 0 crashed in PyGC_Disable below, which
+    // dereferences the thread state. Skipping turns that into an unsampled
+    // allocation; it does not make such a caller safe (its tracker accesses
+    // are unsynchronized), it only keeps the profiler from turning a usually
+    // harmless contract violation into a crash. (3.11's thread state is the
+    // GIL holder's, so this does not catch a caller that runs while another
+    // thread holds the GIL.) dd called PyGC_Disable and then
+    // PyThreadState_Get (fatal without a thread state) here.
+    //
+    // SAFETY: reads the current thread state pointer: no lock, no
+    // allocation.
+    let tstate = unsafe { pyo3::ffi::compat::PyThreadState_GetUnchecked() };
+    if tstate.is_null() {
+        return;
+    }
 
     // Skip tracking if we're already inside the malloc hook on this thread.
     // Reentrant tracking would corrupt the heap tracker's data structures.
@@ -578,9 +663,11 @@ pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
         return;
     };
 
-    // SAFETY: the GIL is held, and the tracker is not borrowed.
-    let mut tb =
-        unsafe { with_alloc_data_invokes_cpython(pooled, size, weighted_size, max_nframe, domain) };
+    // SAFETY: the GIL is held, tstate is the calling thread's, and the
+    // tracker is not borrowed.
+    let mut tb = unsafe {
+        with_alloc_data_invokes_cpython(pooled, size, weighted_size, max_nframe, domain, tstate)
+    };
 
     // Pyroscope patch: birth timestamps are not exported by the Rust profile builder.
     // tb->birth_ns = Datadog::get_monotonic_ns();
@@ -623,9 +710,16 @@ mod tests {
     /// A traceback without frames (max_nframe 0 walks nothing, so no
     /// interpreter is needed) whose heap values identify it.
     fn traceback(id: usize) -> Box<Traceback> {
-        // SAFETY: max_nframe 0 reads no frame.
-        let mut tb =
-            Box::new(unsafe { Traceback::new(1, 1, 0, PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ) });
+        // SAFETY: max_nframe 0 reads no thread state.
+        let mut tb = Box::new(unsafe {
+            Traceback::new(
+                1,
+                1,
+                0,
+                PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+                std::ptr::null_mut(),
+            )
+        });
         tb.sample.push_heap(id, 1);
         tb
     }
