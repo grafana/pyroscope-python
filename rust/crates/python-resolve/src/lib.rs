@@ -185,5 +185,5 @@ fn read_into(addr: usize, out: &mut [u8]) -> Result<(), Error> {
     unsafe { kindasafe::slice(out, addr as u64) }.map_err(|_| Error::ReadMemory)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 static METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

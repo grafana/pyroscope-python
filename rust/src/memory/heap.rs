@@ -332,14 +332,15 @@ unsafe fn with_alloc_data_invokes_cpython(
     max_nframe: u16,
     domain: PyMemAllocatorDomain,
 ) -> Box<Traceback> {
+    // SAFETY (both): the GIL is held.
     match pooled {
         Some(mut tb) => {
             // Initialize it with the new allocation data.
-            tb.init_sample(size, weighted_size, max_nframe, domain);
+            unsafe { tb.init_sample(size, weighted_size, max_nframe, domain) };
             tb
         }
         // Pool is empty, create a new traceback.
-        None => Box::new(Traceback::new(size, weighted_size, max_nframe, domain)),
+        None => Box::new(unsafe { Traceback::new(size, weighted_size, max_nframe, domain) }),
     }
 }
 
@@ -568,12 +569,9 @@ mod tests {
     /// A traceback without frames (max_nframe 0 walks nothing, so no
     /// interpreter is needed) whose heap values identify it.
     fn traceback(id: usize) -> Box<Traceback> {
-        let mut tb = Box::new(Traceback::new(
-            1,
-            1,
-            0,
-            PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
-        ));
+        // SAFETY: max_nframe 0 reads no frame.
+        let mut tb =
+            Box::new(unsafe { Traceback::new(1, 1, 0, PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ) });
         tb.sample.push_heap(id, 1);
         tb
     }

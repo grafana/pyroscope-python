@@ -129,7 +129,7 @@ impl Sample {
         self.truncated = true;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn frames(&self) -> &[InternedFrame] {
         &self.frames
     }
@@ -139,7 +139,7 @@ impl Sample {
         &self.values
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn truncated(&self) -> bool {
         self.truncated
     }
@@ -154,7 +154,12 @@ pub(crate) struct Traceback {
 impl Traceback {
     /// dd's constructor: also collects frames from the current Python frame
     /// chain, see [`Traceback::init_sample`].
-    pub(crate) fn new(
+    ///
+    /// # Safety
+    ///
+    /// As for [`Traceback::init_sample`], unless `max_nframe` is 0: then no
+    /// frame is read.
+    pub(crate) unsafe fn new(
         size: usize,
         weighted_size: usize,
         max_nframe: u16,
@@ -166,7 +171,8 @@ impl Traceback {
         if max_nframe == 0 {
             return tb;
         }
-        tb.init_sample(size, weighted_size, max_nframe, domain);
+        // SAFETY: see above.
+        unsafe { tb.init_sample(size, weighted_size, max_nframe, domain) };
         tb
     }
 
@@ -176,8 +182,10 @@ impl Traceback {
     /// CPython struct reads to avoid allocator reentry from refcount churn
     /// while still collecting Python frames.
     ///
-    /// Must be called with the GIL held, as the allocator hooks are.
-    pub(crate) fn init_sample(
+    /// # Safety
+    ///
+    /// The calling thread holds the GIL, as the allocator hooks do.
+    pub(crate) unsafe fn init_sample(
         &mut self,
         size: usize,
         weighted_size: usize,
@@ -194,7 +202,8 @@ impl Traceback {
         // push_threadinfo was a no-op (no thread labels), so its
         // PyThread_get_thread_ident / PyThread_get_thread_native_id calls had
         // no effect.
-        push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe);
+        // SAFETY: see above.
+        unsafe { push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe) };
     }
 }
 
@@ -222,7 +231,11 @@ pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
 ///
 /// By reading frame pointers directly (borrowed references, no refcount
 /// change) we eliminate that risk and reduce per-frame overhead.
-fn push_stacktrace_to_sample_no_refcount(sample: &mut Sample, max_nframe: u16) {
+///
+/// # Safety
+///
+/// The calling thread holds the GIL: the frames are read directly.
+unsafe fn push_stacktrace_to_sample_no_refcount(sample: &mut Sample, max_nframe: u16) {
     // SAFETY: PyThreadState_Get, which dd calls, only loads the calling
     // thread's state (from _PyRuntime on 3.11, from libpython's thread-local
     // _Py_tss_tstate on 3.12+): no allocation, no lock, no Python object is

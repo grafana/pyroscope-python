@@ -91,14 +91,16 @@ pub(super) fn take_samples() -> Vec<Sample> {
 #[pyfunction]
 fn collect() -> Vec<Sample> {
     let max_nframe = MAX_NFRAME.load(Ordering::Relaxed);
-    let mut tb = Traceback::new(
-        SIZE,
-        WEIGHTED_SIZE,
-        max_nframe,
-        PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
-    );
+    let mut tb = collect_traceback(max_nframe, PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ);
     tb.sample.export_sample();
     take_samples()
+}
+
+/// What the allocator hook collects for the calling thread, which holds the
+/// GIL.
+fn collect_traceback(max_nframe: u16, domain: PyMemAllocatorDomain) -> Traceback {
+    // SAFETY: the callers hold the GIL.
+    unsafe { Traceback::new(SIZE, WEIGHTED_SIZE, max_nframe, domain) }
 }
 
 fn source_line(marker: &str) -> i64 {
@@ -366,12 +368,7 @@ fn reports_a_thread_without_python_frames() {
     let _guard = lock();
     let samples = std::thread::spawn(|| {
         Python::attach(|_| {
-            let mut tb = Traceback::new(
-                SIZE,
-                WEIGHTED_SIZE,
-                128,
-                PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
-            );
+            let mut tb = collect_traceback(128, PyMemAllocatorDomain::PYMEM_DOMAIN_MEM);
             tb.sample.export_sample();
             take_samples()
         })
@@ -626,9 +623,7 @@ fn keeps_one_truncation_marker_across_exports() {
         static KEPT: Mutex<Option<Traceback>> = Mutex::new(None);
         #[pyfunction]
         fn collect_kept() {
-            let tb = Traceback::new(
-                SIZE,
-                WEIGHTED_SIZE,
+            let tb = collect_traceback(
                 MAX_NFRAME.load(Ordering::Relaxed),
                 PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
             );
