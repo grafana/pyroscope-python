@@ -1,8 +1,9 @@
 //! The heap tracker: which allocations to sample, and the live samples.
 //!
 //! Port of dd's `_memalloc_heap.{h,cpp}`. The allocator hooks
-//! ([`super::alloc`]) and the profiler's start/stop call the `memalloc_heap_*`
-//! functions at the end of this file, which keep dd's names and signatures.
+//! ([`super::alloc`]) and the profiler's start, stop, dump and fork handler
+//! call the `memalloc_heap_*` functions at the end of this file, which keep
+//! dd's names.
 //!
 //! # How heap profiler sampling works
 //!
@@ -76,6 +77,7 @@
 use std::ffi::c_void;
 
 use hashbrown::HashMap;
+use pyo3::Python;
 use pyo3::ffi::PyMemAllocatorDomain;
 
 use super::gil_cell::GilCell;
@@ -112,16 +114,6 @@ pub(crate) struct HeapTracker {
     allocs_m: HashMap<usize, Box<Traceback>>,
     /// Bytes allocated since the last sample was collected.
     allocated_memory: u64,
-    /// Number of samples silently dropped because `allocs_m` hit the cap.
-    /// Accumulated across the lifetime of this tracker instance. dd surfaces
-    /// it via `ProfilerStats` so the backend / user can detect data loss;
-    /// Pyroscope has no such statistics (dd's export of the tracker size is
-    /// patched out too).
-    #[allow(
-        dead_code,
-        reason = "kept as in dd; Pyroscope exports no profiler statistics"
-    )]
-    cap_drops: usize,
     /// Traceback pool: reduces allocation overhead. Boxed like the map's
     /// values (dd: `unique_ptr`), so a traceback moves between the two
     /// without being copied or reallocated.
@@ -151,7 +143,6 @@ impl HeapTracker {
             // Pre-allocate map capacity to avoid rehashing during ramp-up.
             allocs_m: HashMap::with_capacity(INITIAL_ALLOC_MAP_CAPACITY),
             allocated_memory: 0,
-            cap_drops: 0,
             // Pre-allocate pool capacity to avoid reallocations.
             pool: Vec::with_capacity(POOL_CAPACITY),
         }
@@ -183,11 +174,10 @@ impl HeapTracker {
         }
 
         // This cap bounds memory use but creates blind spots: once allocs_m
-        // is full, new allocations are not sampled. cap_drops tracks how often
-        // this happens so we can observe whether the limit is ever reached in
-        // practice.
+        // is full, new allocations are not sampled.
+        // Pyroscope patch: dd counts these drops (cap_drops) for its profiler
+        // statistics, which Pyroscope does not have; the count is not kept.
         if self.allocs_m.len() >= TRACEBACK_ARRAY_MAX_COUNT {
-            self.cap_drops += 1;
             self.reset_sampling_state_no_cpython();
             return None;
         }
@@ -276,8 +266,6 @@ impl HeapTracker {
         // (capacity 128 or more, which the initial reserve already gives), so
         // the child starts from an empty, unreserved map, as in dd.
         self.allocs_m.shrink_to(0);
-
-        self.cap_drops = 0;
 
         // Reset the sampling state to start fresh after fork.
         self.reset_sampling_state_no_cpython();
@@ -376,13 +364,11 @@ fn heap_count(size: usize, sample_size: u64) -> i64 {
 /// Global instance of the heap tracker (dd's `heap_tracker_t::instance`).
 static HEAP_TRACKER: GilCell<Option<HeapTracker>> = GilCell::new(None);
 
-/// dd's `memalloc_heap_postfork_child`: reset the tracker in a forked child.
-///
-/// # Safety
-///
-/// The calling thread holds the GIL (an `os.register_at_fork` callback does).
-pub(crate) unsafe fn memalloc_heap_postfork_child() {
-    // SAFETY: the caller holds the GIL; postfork_child makes no CPython call.
+/// dd's `memalloc_heap_postfork_child`: reset the tracker in a forked child
+/// (from an `os.register_at_fork` callback, which holds the GIL).
+pub(crate) fn memalloc_heap_postfork_child(_py: Python<'_>) {
+    // SAFETY: the token proves that the GIL is held; postfork_child makes no
+    // CPython call.
     unsafe {
         HEAP_TRACKER.with(|instance| {
             if let Some(tracker) = instance {
@@ -392,21 +378,19 @@ pub(crate) unsafe fn memalloc_heap_postfork_child() {
     }
 }
 
-// The heap tracker API of dd's _memalloc_heap.h, for the allocator hooks and
-// memalloc_start / memalloc_stop / memalloc_heap_py (super::alloc). All of
-// them need the GIL, which the hooks of the OBJ and MEM domains hold.
+// The heap tracker API of dd's _memalloc_heap.h. All of it needs the GIL.
+// memalloc_start / memalloc_stop / memalloc_heap_py (super::alloc) hold the
+// token and pass it, as the fork handler does to memalloc_heap_postfork_child
+// above. The allocator hooks of the OBJ and MEM domains hold the GIL without
+// a token, so the two functions they call (untrack and track) are unsafe.
 
 /// dd's `memalloc_heap_tracker_init_no_cpython`: create the heap tracker,
 /// unless it exists. Returns whether it did.
-///
-/// # Safety
-///
-/// The calling thread holds the GIL.
 #[must_use]
-pub(crate) unsafe fn memalloc_heap_tracker_init_no_cpython(sample_size: u32) -> bool {
+pub(crate) fn memalloc_heap_tracker_init_no_cpython(_py: Python<'_>, sample_size: u32) -> bool {
     // TODO(dsn): what should we do if this was already initialized?
-    // SAFETY: the caller holds the GIL; creating the tracker only allocates
-    // with the Rust allocator.
+    // SAFETY: the token proves that the GIL is held; creating the tracker
+    // only allocates with the Rust allocator.
     unsafe {
         HEAP_TRACKER.with(|instance| {
             if instance.is_none() {
@@ -421,26 +405,20 @@ pub(crate) unsafe fn memalloc_heap_tracker_init_no_cpython(sample_size: u32) -> 
 
 /// dd's `memalloc_heap_tracker_deinit_no_cpython`: delete the heap tracker,
 /// if any.
-///
-/// # Safety
-///
-/// The calling thread holds the GIL.
-pub(crate) unsafe fn memalloc_heap_tracker_deinit_no_cpython() {
+pub(crate) fn memalloc_heap_tracker_deinit_no_cpython(_py: Python<'_>) {
     // Clear the instance first and drop the old one outside the critical
     // section, so that if the drop released the GIL (it does not: it only
     // frees Rust memory), None would be the sentinel.
-    // SAFETY: the caller holds the GIL; take() makes no CPython call.
+    // SAFETY: the token proves that the GIL is held; take() makes no CPython
+    // call.
     let old_instance = unsafe { HEAP_TRACKER.with(Option::take) };
     drop(old_instance);
 }
 
 /// dd's `memalloc_heap_no_cpython`: export the live heap samples.
-///
-/// # Safety
-///
-/// The calling thread holds the GIL.
-pub(crate) unsafe fn memalloc_heap_no_cpython() {
-    // SAFETY: the caller holds the GIL; see export_heap_no_cpython.
+pub(crate) fn memalloc_heap_no_cpython(_py: Python<'_>) {
+    // SAFETY: the token proves that the GIL is held; see
+    // export_heap_no_cpython.
     unsafe {
         HEAP_TRACKER.with(|instance| {
             if let Some(tracker) = instance {
@@ -717,11 +695,10 @@ mod tests {
         }
         assert_eq!(tracker.allocs_m.len(), usize::from(u16::MAX));
         let mut rng = tracker.rng.clone();
-        // Full: an allocation that reaches the target is dropped, counted,
-        // and starts a new sampling interval.
+        // Full: an allocation that reaches the target is dropped and starts
+        // a new sampling interval.
         tracker.allocated_memory = 5;
         assert_eq!(tracker.should_sample_no_cpython(usize::MAX >> 1), None);
-        assert_eq!(tracker.cap_drops, 1);
         assert_eq!(tracker.allocated_memory, 0);
         assert_eq!(
             tracker.current_sample_size,
@@ -730,11 +707,13 @@ mod tests {
         // Below the target nothing changes.
         tracker.current_sample_size = 100;
         assert_eq!(tracker.should_sample_no_cpython(1), None);
-        assert_eq!((tracker.cap_drops, tracker.allocated_memory), (1, 1));
+        assert_eq!(
+            (tracker.allocated_memory, tracker.current_sample_size),
+            (1, 100)
+        );
         // One untracked entry makes room again.
         tracker.untrack_no_cpython(7);
         assert_eq!(tracker.should_sample_no_cpython(99), Some(100));
-        assert_eq!(tracker.cap_drops, 1);
     }
 
     #[test]
@@ -805,7 +784,6 @@ mod tests {
         for ptr in 0..2 {
             tracker.untrack_no_cpython(ptr);
         }
-        tracker.cap_drops = 3;
         tracker.allocated_memory = 17;
         assert_eq!((tracker.allocs_m.len(), tracker.pool.len()), (3, 2));
 
@@ -813,7 +791,7 @@ mod tests {
         assert!(tracker.allocs_m.is_empty());
         assert_eq!(tracker.allocs_m.capacity(), 0);
         assert!(tracker.pool.is_empty());
-        assert_eq!((tracker.cap_drops, tracker.allocated_memory), (0, 0));
+        assert_eq!(tracker.allocated_memory, 0);
         // The engine is not reseeded: the child continues the sequence.
         assert_eq!(tracker.current_sample_size, u64::from(targets[6]));
         assert_eq!(tracker.get_sample_size(), 1024);

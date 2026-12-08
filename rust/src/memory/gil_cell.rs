@@ -9,7 +9,8 @@
 //! no critical section starts while another one is running.
 //!
 //! [`GilCell`] is that, for Rust: the value is only reachable inside
-//! [`GilCell::with`], which hands out a `&mut` for the duration of a closure.
+//! [`GilCell::with`] (on which [`GilCell::get`] and [`GilCell::set`] build),
+//! which hands out a `&mut` for the duration of a closure.
 //! The caller promises that it holds the GIL and that the closure does nothing
 //! that could enter another critical section on the same cell, i.e. nothing
 //! that can call back into the allocator hooks (an allocation or free with the
@@ -27,8 +28,23 @@
 //! held and that no other critical section on the cell is running. A failed
 //! check panics, which aborts when it happens inside an allocator hook, as
 //! dd's `assert` does.
+//!
+//! # The GIL token
+//!
+//! [`GilCell::with`] stays `unsafe` for a caller that holds a [`Python`]
+//! token, and there is deliberately no safe `with` that takes one: the token
+//! proves that the GIL is held, but not the second half of the contract. The
+//! closure could still allocate with the Python allocator or call into Python
+//! (with the token it captured), which re-enters the hooks and their critical
+//! sections. A function that takes the token and runs a fixed `_no_cpython`
+//! closure can be safe itself, as the heap tracker's init, deinit and export
+//! are. For `Copy` values, [`GilCell::get`] and [`GilCell::set`] take the
+//! token and are safe: no code runs while they hold the `&mut`. The allocator
+//! hooks hold the GIL by contract, without a token, and use `with`.
 
 use std::cell::UnsafeCell;
+
+use pyo3::Python;
 
 /// A value accessed only with the GIL held; see the module docs.
 pub(crate) struct GilCell<T> {
@@ -76,6 +92,23 @@ impl<T> GilCell<T> {
     }
 }
 
+impl<T: Copy> GilCell<T> {
+    /// The value. The token proves that the GIL is held.
+    #[inline]
+    pub(crate) fn get(&self, _py: Python<'_>) -> T {
+        // SAFETY: the token proves that the GIL is held, and copying a `Copy`
+        // value runs no other code.
+        unsafe { self.with(|value| *value) }
+    }
+
+    /// Replaces the value. The token proves that the GIL is held.
+    #[inline]
+    pub(crate) fn set(&self, _py: Python<'_>, value: T) {
+        // SAFETY: as in `get`; a `Copy` value has no destructor to run.
+        unsafe { self.with(|slot| *slot = value) }
+    }
+}
+
 /// dd's `memalloc_gil_debug_guard_t`: marks a critical section in debug
 /// builds.
 #[cfg(debug_assertions)]
@@ -113,7 +146,6 @@ impl Drop for DebugSection<'_> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use pyo3::prelude::*;
 
     #[test]
     fn with_gives_exclusive_access_in_turn() {
@@ -133,6 +165,18 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn get_and_set_copy_the_value_in_and_out() {
+        static CELL: GilCell<u32> = GilCell::new(1);
+        Python::attach(|py| {
+            assert_eq!(CELL.get(py), 1);
+            CELL.set(py, 2);
+            assert_eq!(CELL.get(py), 2);
+            // SAFETY: the GIL is held; the closure only copies the value.
+            assert_eq!(unsafe { CELL.with(|v| *v) }, 2);
+        });
     }
 
     #[cfg(debug_assertions)]

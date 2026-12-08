@@ -35,20 +35,12 @@ const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
 /// The values of one sampled allocation, as `Pyroscope::Sample` held them.
+#[derive(Default)]
 pub(crate) struct SampleValues {
     pub(crate) alloc_space: usize,
     pub(crate) alloc_count: usize,
     pub(crate) heap_space: usize,
     pub(crate) heap_count: usize,
-}
-
-const fn zero_values() -> SampleValues {
-    SampleValues {
-        alloc_space: 0,
-        alloc_count: 0,
-        heap_space: 0,
-        heap_count: 0,
-    }
 }
 
 /// Pyroscope's `Pyroscope::Sample`: interned frames, innermost first, and the
@@ -67,7 +59,7 @@ impl Sample {
             // the walk nor the export reallocates.
             frames: Vec::with_capacity(max_nframes + 1),
             max_nframes,
-            values: zero_values(),
+            values: SampleValues::default(),
             truncated: false,
         }
     }
@@ -108,15 +100,15 @@ impl Sample {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.values = zero_values();
+        self.values = SampleValues::default();
         self.frames.clear();
         self.truncated = false;
     }
 
-    /// Pushes the frames and values to the memory profile builder. On the first
-    /// export after a truncated walk, the countless `<truncated>` frame is
-    /// appended on the root side, once: it stays in the frames for later (heap)
-    /// exports.
+    /// Pushes the frames and values to the memory profile. On the first export
+    /// after a truncated walk, the countless `<truncated>` frame is appended on
+    /// the root side, once: it stays in the frames for later (heap) exports.
+    /// A sample without frames is not exported.
     pub(crate) fn export_sample(&mut self) {
         if self.truncated {
             const MARKER: &str = "<truncated>";
@@ -124,7 +116,6 @@ impl Sample {
             self.push_frame_impl(id, id, 0);
             self.truncated = false;
         }
-        // pyroscope_push_sample, which Pyroscope.h called, dropped empty stacks.
         if self.frames.is_empty() {
             return;
         }

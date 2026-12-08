@@ -378,21 +378,17 @@ extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usi
 /// dd's `memalloc_start`: create the heap tracker and install the allocator
 /// hooks.
 ///
-/// Pyroscope's C ABI version of it returned 0, or -1 with a Python exception
-/// set, instead of being a Python extension-module callback; this returns the
-/// exception. Fails if the profiler is already started or an argument is out
-/// of range, and then changes nothing.
+/// dd's is a Python module function that parses its arguments and raises;
+/// this one takes them typed and returns the exception. Fails if the profiler
+/// is already started or an argument is out of range, and then changes
+/// nothing.
 pub(crate) fn memalloc_start(
-    _py: Python<'_>,
+    py: Python<'_>,
     max_nframe: u16,
     heap_sample_size: u64,
     enable_mem_domain: bool,
 ) -> PyResult<()> {
-    // The GIL is held (the token) for every GilCell section and CPython call
-    // below; the sections only read or write plain values.
-
-    // SAFETY: see above.
-    if unsafe { MEMALLOC_ENABLED.with(|enabled| *enabled) } {
+    if MEMALLOC_ENABLED.get(py) {
         return Err(PyRuntimeError::new_err(
             "the memalloc module is already started",
         ));
@@ -420,12 +416,7 @@ pub(crate) fn memalloc_start(
         )));
     }
 
-    // SAFETY: see above.
-    unsafe {
-        GLOBAL_MEMALLOC_CTX
-            .max_nframe
-            .with(|ctx_max_nframe| *ctx_max_nframe = max_nframe);
-    }
+    GLOBAL_MEMALLOC_CTX.max_nframe.set(py, max_nframe);
 
     if heap_sample_size > u64::from(MAX_HEAP_SAMPLE_SIZE) {
         return Err(PyValueError::new_err(format!(
@@ -433,32 +424,27 @@ pub(crate) fn memalloc_start(
         )));
     }
 
-    // SAFETY: the GIL is held.
-    if !unsafe { heap::memalloc_heap_tracker_init_no_cpython(heap_sample_size as u32) } {
+    if !heap::memalloc_heap_tracker_init_no_cpython(py, heap_sample_size as u32) {
         return Err(PyRuntimeError::new_err("failed to initialize heap tracker"));
     }
 
-    // SAFETY: the GIL is held, and the hooks are not installed (not enabled).
+    // SAFETY: the GIL is held (the token), and the hooks are not installed
+    // (not enabled).
     unsafe { GLOBAL_MEMALLOC_CTX.install() };
 
     #[cfg(Py_3_12)]
     if enable_mem_domain {
+        GLOBAL_MEMALLOC_CTX_MEM.max_nframe.set(py, max_nframe);
         // SAFETY: as for the OBJ domain above.
-        unsafe {
-            GLOBAL_MEMALLOC_CTX_MEM
-                .max_nframe
-                .with(|ctx_max_nframe| *ctx_max_nframe = max_nframe);
-            GLOBAL_MEMALLOC_CTX_MEM.install();
-            MEMALLOC_MEM_INSTALLED.with(|installed| *installed = true);
-        }
+        unsafe { GLOBAL_MEMALLOC_CTX_MEM.install() };
+        MEMALLOC_MEM_INSTALLED.set(py, true);
     }
     // MEM-domain hooks are only installed on Python 3.12+ (see the module
     // docs).
     #[cfg(not(Py_3_12))]
     let _ = enable_mem_domain;
 
-    // SAFETY: see above.
-    unsafe { MEMALLOC_ENABLED.with(|enabled| *enabled = true) };
+    MEMALLOC_ENABLED.set(py, true);
 
     Ok(())
 }
@@ -467,12 +453,8 @@ pub(crate) fn memalloc_start(
 /// tracker.
 ///
 /// Pyroscope patch: idempotent (dd raises when it is not started).
-pub(crate) fn memalloc_stop(_py: Python<'_>) {
-    // The GIL is held (the token) for every GilCell section and CPython call
-    // below; the sections only read or write plain values.
-
-    // SAFETY: see above.
-    if !unsafe { MEMALLOC_ENABLED.with(|enabled| *enabled) } {
+pub(crate) fn memalloc_stop(py: Python<'_>) {
+    if !MEMALLOC_ENABLED.get(py) {
         return;
     }
 
@@ -482,12 +464,12 @@ pub(crate) fn memalloc_stop(_py: Python<'_>) {
     // iter_events or memalloc_heap. The higher-level collector deals with
     // this.
     //
-    // SAFETY: the GIL is held, and the hooks are installed (enabled).
+    // SAFETY: the GIL is held (the token), and the hooks are installed
+    // (enabled).
     unsafe { GLOBAL_MEMALLOC_CTX.uninstall() };
 
     #[cfg(Py_3_12)]
-    // SAFETY: see above.
-    if unsafe { MEMALLOC_MEM_INSTALLED.with(|installed| *installed) } {
+    if MEMALLOC_MEM_INSTALLED.get(py) {
         // SAFETY: the GIL is held, and the MEM hooks are installed.
         unsafe { GLOBAL_MEMALLOC_CTX_MEM.uninstall() };
         // Pyroscope patch: deliberately leave the MEM domain's published
@@ -497,29 +479,24 @@ pub(crate) fn memalloc_stop(_py: Python<'_>) {
         // to our hook, so a stale pointer is harmless. Nulling it here would
         // make an in-flight memalloc_free load NULL and fast-exit without
         // delegating to the underlying free, leaking that allocation.
-        // SAFETY: see above.
-        unsafe { MEMALLOC_MEM_INSTALLED.with(|installed| *installed = false) };
+        MEMALLOC_MEM_INSTALLED.set(py, false);
     }
 
-    // SAFETY: the GIL is held.
-    unsafe { heap::memalloc_heap_tracker_deinit_no_cpython() };
+    heap::memalloc_heap_tracker_deinit_no_cpython(py);
 
-    // SAFETY: see above.
-    unsafe { MEMALLOC_ENABLED.with(|enabled| *enabled = false) };
+    MEMALLOC_ENABLED.set(py, false);
 }
 
 /// dd's `memalloc_heap_py`: export the live heap samples to the memory
 /// profile.
 ///
 /// Pyroscope patch: a no-op when not started (dd raises).
-pub(crate) fn memalloc_heap_py(_py: Python<'_>) {
-    // SAFETY: the GIL is held (the token); the closure only copies the value.
-    if !unsafe { MEMALLOC_ENABLED.with(|enabled| *enabled) } {
+pub(crate) fn memalloc_heap_py(py: Python<'_>) {
+    if !MEMALLOC_ENABLED.get(py) {
         return;
     }
 
-    // SAFETY: the GIL is held.
-    unsafe { heap::memalloc_heap_no_cpython() };
+    heap::memalloc_heap_no_cpython(py);
 }
 
 #[cfg(all(test, not(miri)))]
@@ -792,8 +769,8 @@ def track_site(size):
             );
             assert_eq!(allocators(), original);
 
-            // SAFETY (heap calls): the GIL is held. No tracker was left behind.
-            assert!(unsafe { heap::memalloc_heap_tracker_init_no_cpython(0) });
+            // No tracker was left behind.
+            assert!(heap::memalloc_heap_tracker_init_no_cpython(py, 0));
             // Heap samples are only exported while started, even if a tracker
             // exists (start never leaves one).
             call(&module, "track_site", &[100]);
@@ -801,7 +778,7 @@ def track_site(size):
             assert_eq!(site_samples(), [(track_site.clone(), vec![1, 100, 0, 0])]);
             memalloc_heap_py(py);
             assert_eq!(site_samples(), []);
-            unsafe { heap::memalloc_heap_no_cpython() };
+            heap::memalloc_heap_no_cpython(py);
             assert_eq!(site_samples(), [(track_site, vec![0, 0, 1, 100])]);
             // And an existing tracker fails the start.
             assert_error::<PyRuntimeError>(
@@ -810,7 +787,7 @@ def track_site(size):
                 "failed to initialize heap tracker",
             );
             assert_eq!(allocators(), original);
-            unsafe { heap::memalloc_heap_tracker_deinit_no_cpython() };
+            heap::memalloc_heap_tracker_deinit_no_cpython(py);
 
             // The bounds are accepted. Without the MEM domain, only OBJ is
             // hooked.
@@ -825,14 +802,14 @@ def track_site(size):
             );
             assert_eq!(allocators(), (obj_hooks, original.1));
             // The tracker exists while started.
-            assert!(!unsafe { heap::memalloc_heap_tracker_init_no_cpython(0) });
+            assert!(!heap::memalloc_heap_tracker_init_no_cpython(py, 0));
 
             // Stop restores the allocators and deletes the tracker; it is
             // idempotent.
             memalloc_stop(py);
             assert_eq!(allocators(), original);
-            assert!(unsafe { heap::memalloc_heap_tracker_init_no_cpython(0) });
-            unsafe { heap::memalloc_heap_tracker_deinit_no_cpython() };
+            assert!(heap::memalloc_heap_tracker_init_no_cpython(py, 0));
+            heap::memalloc_heap_tracker_deinit_no_cpython(py);
             memalloc_stop(py);
             assert_eq!(allocators(), original);
 
