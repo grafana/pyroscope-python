@@ -9,9 +9,9 @@ use crate::ffi::FFIInternedString;
 use crate::ffi::{FFIFrame, FFISampleValues};
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
 use hashbrown::hash_map::EntryRef;
-use std::borrow::Borrow;
+use hashbrown::{DefaultHashBuilder, HashTable, hash_table};
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(C)]
@@ -237,18 +237,60 @@ impl<K: ProfileKind> PProfBuilder<K> {
         self.ffi_samples.clear();
         self.ffi_locations_scratch.clear();
     }
+
+    /// Take the window's profile and reset the builder. The profile gets a copy
+    /// of all of `st`, so `st` should hold only this window's strings.
     pub fn take_profile_and_reset(
         &mut self,
         st: &StringTable,
         time_range: &TimeRange,
     ) -> Option<Profile> {
+        let mut profile = self.take_window(time_range)?;
+        st.clone_pprof_table(&mut profile.string_table);
+        Some(profile)
+    }
+
+    /// Take the window's profile and reset the builder. The profile gets a
+    /// string table of its own with only the strings it references, and its
+    /// profile type is interned there.
+    ///
+    /// `shared` is the table that the builder's string IDs index. It is only
+    /// read, so IDs that outlive the window stay valid: live heap samples keep
+    /// theirs across uploads. The cost is in the referenced strings, not in
+    /// the size of `shared`.
+    pub fn take_compacted_profile_and_reset(
+        &mut self,
+        shared: &StringTable,
+        period: K::PeriodConfig,
+        time_range: &TimeRange,
+    ) -> Option<Profile> {
+        let mut profile = self.take_window(time_range)?;
+        let mut own = StringTable::new();
+        remap_string_ids(&mut profile, |id| {
+            if id == 0 {
+                return 0;
+            }
+            // An ID that `shared` never handed out is not expected. Like a
+            // failed interning, it becomes the empty string.
+            let s = u32::try_from(id)
+                .ok()
+                .and_then(|index| shared.get(&StringID { index }))
+                .unwrap_or("");
+            own.add(s).pprof()
+        });
+        K::set_profile_type(&mut profile, &mut own, period);
+        profile.string_table = own.into_pprof_table();
+        Some(profile)
+    }
+
+    /// The window's profile without a string table, or `None` without samples.
+    fn take_window(&mut self, time_range: &TimeRange) -> Option<Profile> {
         self.flush_ffi_samples();
         if self.profile.sample.is_empty() {
             self.reset();
             return None;
         }
         self.set_time_range(time_range);
-        st.clone_pprof_table(&mut self.profile.string_table);
         let profile = std::mem::take(&mut self.profile);
         self.reset();
         Some(profile)
@@ -334,7 +376,40 @@ impl PProfBuilder<PySpyProfile> {
     }
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
+/// Replace every string ID in `profile` with `remap(id)`. The string table
+/// itself is left alone.
+fn remap_string_ids(profile: &mut Profile, mut remap: impl FnMut(i64) -> i64) {
+    let mut value_type = |v: &mut ValueType| {
+        v.r#type = remap(v.r#type);
+        v.unit = remap(v.unit);
+    };
+    profile.sample_type.iter_mut().for_each(&mut value_type);
+    if let Some(period_type) = &mut profile.period_type {
+        value_type(period_type);
+    }
+    for label in profile.sample.iter_mut().flat_map(|s| &mut s.label) {
+        label.key = remap(label.key);
+        label.str = remap(label.str);
+        label.num_unit = remap(label.num_unit);
+    }
+    for mapping in &mut profile.mapping {
+        mapping.filename = remap(mapping.filename);
+        mapping.build_id = remap(mapping.build_id);
+    }
+    for function in &mut profile.function {
+        function.name = remap(function.name);
+        function.system_name = remap(function.system_name);
+        function.filename = remap(function.filename);
+    }
+    profile.drop_frames = remap(profile.drop_frames);
+    profile.keep_frames = remap(profile.keep_frames);
+    for comment in &mut profile.comment {
+        *comment = remap(*comment);
+    }
+    profile.default_sample_type = remap(profile.default_sample_type);
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
 pub struct StringID {
     pub index: u32,
 }
@@ -346,12 +421,6 @@ impl StringID {
 }
 
 impl StringID {
-    pub fn new(vec: &hashbrown::HashMap<StringSetKey, ()>) -> Self {
-        let id: usize = vec.len();
-        assert!(id < u32::MAX as usize);
-        let id: u32 = id as u32;
-        Self { index: id }
-    }
     pub fn empty_ffi_string() -> FFIInternedString {
         FFIInternedString { index: 0 }
     }
@@ -369,40 +438,16 @@ impl From<&StringID> for FFIInternedString {
     }
 }
 
+/// Interned strings with dense IDs: ID `n` is index `n` of the pprof string
+/// table made from this table, and `get` finds the string of an ID by index,
+/// not by a search. ID 0 is always the empty string.
 pub struct StringTable {
-    pub set: hashbrown::HashMap<StringSetKey, ()>,
+    /// `strings[id]` is the string with ID `id`.
+    strings: Vec<Box<str>>,
+    /// The IDs, hashed by their strings.
+    ids: HashTable<u32>,
+    hasher: DefaultHashBuilder,
 }
-
-pub struct StringSetKey {
-    pub str: String,
-    pub index: StringID,
-}
-
-impl Borrow<str> for StringSetKey {
-    fn borrow(&self) -> &str {
-        &self.str
-    }
-}
-
-// impl Borrow<String> for StringSetKey {
-//     fn borrow(&self) -> &String {
-//         &self.str
-//     }
-// }
-
-impl Hash for StringSetKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.str.hash(state)
-    }
-}
-
-impl PartialEq<Self> for StringSetKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.str == other.str
-    }
-}
-
-impl Eq for StringSetKey {}
 
 impl Default for StringTable {
     fn default() -> Self {
@@ -413,7 +458,9 @@ impl Default for StringTable {
 impl StringTable {
     pub fn new() -> Self {
         let mut s = Self {
-            set: hashbrown::HashMap::new(),
+            strings: Vec::new(),
+            ids: HashTable::new(),
+            hasher: DefaultHashBuilder::default(),
         };
         s.add("");
         s
@@ -422,59 +469,80 @@ impl StringTable {
     /// Drop interned strings and invalidate their IDs while retaining table capacity.
     /// The empty string is reinserted at index zero.
     pub fn clear(&mut self) {
-        self.set.clear();
+        self.strings.clear();
+        self.ids.clear();
         self.add("");
     }
 
+    /// Make room for `additional` more strings.
+    pub fn reserve(&mut self, additional: usize) {
+        let Self {
+            strings,
+            ids,
+            hasher,
+        } = self;
+        strings.reserve(additional);
+        ids.reserve(additional, |&id| hasher.hash_one(&*strings[id as usize]));
+    }
+
+    /// The number of strings, the empty one included.
+    #[allow(clippy::len_without_is_empty)] // Never empty: it always holds "".
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
     pub fn add(&mut self, s: &str) -> StringID {
-        let next_id = StringID::new(&self.set);
-        let k = self.set.entry_ref(s);
-        match k {
-            EntryRef::Occupied(v) => v.key().index.clone(),
-            EntryRef::Vacant(v) => {
-                let k = StringSetKey {
-                    str: s.to_owned(),
-                    index: next_id.clone(),
-                };
-                v.insert_entry_with_key(k, ());
-                next_id
+        let Self {
+            strings,
+            ids,
+            hasher,
+        } = self;
+        let entry = ids.entry(
+            hasher.hash_one(s),
+            |&id| *strings[id as usize] == *s,
+            |&id| hasher.hash_one(&*strings[id as usize]),
+        );
+        match entry {
+            hash_table::Entry::Occupied(entry) => StringID {
+                index: *entry.get(),
+            },
+            hash_table::Entry::Vacant(entry) => {
+                assert!(strings.len() < u32::MAX as usize);
+                let index = strings.len() as u32;
+                entry.insert(index);
+                strings.push(s.into());
+                StringID { index }
             }
         }
     }
 
+    /// The string with ID `id`, or `None` for an ID that this table has not
+    /// handed out since it was created or last cleared.
+    pub fn get(&self, id: &StringID) -> Option<&str> {
+        self.strings.get(id.index as usize).map(|s| &**s)
+    }
+
     #[cfg(debug_assertions)]
     pub fn debug_get_ffi(&self, id: &FFIInternedString) -> &str {
-        self.set
-            .iter()
-            .find(|it| it.0.index.index == id.index)
-            .map(|it| it.0.str.as_str())
-            .unwrap_or("NOT FOUND WTF")
+        self.get(&id.into()).unwrap_or("NOT FOUND WTF")
     }
 
     pub fn memory_size_bytes(&self) -> usize {
-        let mut sz: usize = self.set.allocation_size();
-        for x in self.set.keys() {
-            sz += x.str.len();
+        let mut sz =
+            self.ids.allocation_size() + self.strings.capacity() * std::mem::size_of::<Box<str>>();
+        for s in &self.strings {
+            sz += s.len();
         }
         sz
     }
 
     pub fn into_pprof_table(self) -> Vec<String> {
-        let mut v = vec!["".to_string(); self.set.len()];
-        for x in self.set.into_keys() {
-            let idx = x.index.index as usize;
-            v[idx] = x.str;
-        }
-        v
+        self.strings.into_iter().map(String::from).collect()
     }
 
     pub fn clone_pprof_table(&self, dst: &mut Vec<String>) {
         dst.clear();
-        dst.resize(self.set.len(), String::new());
-        for x in self.set.keys() {
-            let idx = x.index.index as usize;
-            dst[idx] = x.str.clone();
-        }
+        dst.extend(self.strings.iter().map(|s| String::from(&**s)));
     }
 }
 
@@ -512,10 +580,90 @@ pub mod ffi {
 mod tests {
     use super::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
     use super::{
-        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, StringID, StringTable,
+        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, PySpyProfile, StringID,
+        StringTable,
     };
     use crate::TimeRange;
+    use crate::proto::Profile;
+    use prost::Message;
     use std::time::{Duration, UNIX_EPOCH};
+
+    const HEAP_SAMPLE_SIZE: u64 = 512 * 1024;
+
+    fn ten_seconds() -> TimeRange {
+        TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap()
+    }
+
+    /// The profile as uploaded: encoded, then decoded again.
+    fn uploaded(profile: Profile) -> (Profile, usize) {
+        let bytes = profile.encode_to_vec();
+        (Profile::decode(bytes.as_slice()).unwrap(), bytes.len())
+    }
+
+    /// A sample's (function, filename, line) frames from root to leaf, its
+    /// values and its (key, value) labels.
+    type DecodedSample<'a> = (
+        Vec<(&'a str, &'a str, i64)>,
+        Vec<i64>,
+        Vec<(&'a str, &'a str)>,
+    );
+
+    /// Every sample, decoded and sorted.
+    fn samples(profile: &Profile) -> Vec<DecodedSample<'_>> {
+        let string = |id: i64| profile.string_table[id as usize].as_str();
+        let mut samples: Vec<_> = profile
+            .sample
+            .iter()
+            .map(|sample| {
+                let frames = sample
+                    .location_id
+                    .iter()
+                    .rev()
+                    .flat_map(|id| {
+                        let location = profile.location.iter().find(|l| l.id == *id).unwrap();
+                        location.line.iter().map(|line| {
+                            let function = profile
+                                .function
+                                .iter()
+                                .find(|f| f.id == line.function_id)
+                                .unwrap();
+                            (string(function.name), string(function.filename), line.line)
+                        })
+                    })
+                    .collect();
+                let labels = sample
+                    .label
+                    .iter()
+                    .map(|l| (string(l.key), string(l.str)))
+                    .collect();
+                (frames, sample.value.clone(), labels)
+            })
+            .collect();
+        samples.sort();
+        samples
+    }
+
+    fn memory_profile_type(profile: &Profile) -> (Vec<(&str, &str)>, (&str, &str), i64) {
+        let string = |id: i64| profile.string_table[id as usize].as_str();
+        let sample_type = profile
+            .sample_type
+            .iter()
+            .map(|t| (string(t.r#type), string(t.unit)))
+            .collect();
+        let period_type = profile.period_type.as_ref().unwrap();
+        (
+            sample_type,
+            (string(period_type.r#type), string(period_type.unit)),
+            profile.period,
+        )
+    }
+
+    const MEMORY_SAMPLE_TYPES: [(&str, &str); 4] = [
+        ("alloc_objects", "count"),
+        ("alloc_space", "bytes"),
+        ("inuse_objects", "count"),
+        ("inuse_space", "bytes"),
+    ];
 
     fn frame(function_name: u32, file_name: u32, line: i32) -> FFIFrame {
         FFIFrame {
@@ -607,7 +755,7 @@ mod tests {
         assert_eq!(profile.sample.len(), 1);
         assert_eq!(profile.sample[0].value, vec![1, 100, 2, 300]);
         assert_eq!(profile.sample_type.len(), 4);
-        assert_eq!(profile.string_table.len(), strings.set.len());
+        assert_eq!(profile.string_table.len(), strings.len());
         assert_eq!(profile.duration_nanos, 10_000_000_000);
 
         assert!(
@@ -640,48 +788,265 @@ mod tests {
     }
 
     #[test]
+    fn strings_are_found_by_id() {
+        let mut strings = StringTable::new();
+        let name = strings.add("some.module:some_function");
+        let filename = strings.add("some/module.py");
+        assert_eq!(strings.add("some.module:some_function"), name);
+        assert_eq!(strings.get(&StringID { index: 0 }), Some(""));
+        assert_eq!(strings.get(&name), Some("some.module:some_function"));
+        assert_eq!(strings.get(&filename), Some("some/module.py"));
+        assert_eq!(strings.get(&StringID { index: 3 }), None);
+        assert_eq!(strings.len(), 3);
+        assert_eq!(
+            strings.into_pprof_table(),
+            ["", "some.module:some_function", "some/module.py"]
+        );
+    }
+
+    #[test]
     fn clear_reuses_capacity_and_resets_string_ids() {
         let mut strings = StringTable::new();
-        strings.set.reserve(128);
-        strings.add(&"old name".repeat(1024));
+        strings.reserve(128);
+        let reserved = strings.memory_size_bytes();
+        let old = strings.add(&"old name".repeat(1024));
         strings.add("old filename.py");
-        let capacity = strings.set.capacity();
-        let allocation_size = strings.set.allocation_size();
+        assert_eq!(
+            strings.memory_size_bytes(),
+            reserved + "old name".len() * 1024 + "old filename.py".len()
+        );
         strings.clear();
-        assert_eq!(strings.set.capacity(), capacity);
-        assert_eq!(strings.memory_size_bytes(), allocation_size);
-        assert_eq!(strings.set.len(), 1);
+        assert_eq!(strings.memory_size_bytes(), reserved);
+        assert_eq!(strings.len(), 1);
+        assert_eq!(strings.get(&old), None);
         assert_eq!(strings.add("").index, 0);
         assert_eq!(strings.add("new filename.py").index, 1);
         assert_eq!(strings.into_pprof_table(), ["", "new filename.py"]);
     }
 
     #[test]
-    fn take_profile_and_reset_leaves_the_string_table_intact() {
-        // The master table is shared by every profiler and must survive every
-        // upload window: indices handed out to C++ in one window still have to
-        // resolve in the next, because live tracebacks keep holding them.
-        // dump_pprof is feature-gated and needs Python attached, so the
-        // property is tested directly here.
+    fn compacted_profile_holds_only_the_referenced_strings() {
+        // The shared table also holds strings no sample references, like the
+        // names of functions whose allocations were freed long ago.
+        let mut shared = StringTable::new();
+        for i in 0..100 {
+            shared.add(&format!("unreferenced_{i}"));
+        }
+        let main = shared.add("main").index;
+        let work = shared.add("work").index;
+        let alloc = shared.add("alloc").index;
+        let app = shared.add("app.py").index;
+        let lib = shared.add("lib.py").index;
+        let shared_len = shared.len();
+
         let mut builder = PProfBuilder::<MemoryProfile>::new();
-        let mut strings = StringTable::new();
-        let time_range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+        // Leaf to root, as the memory profiler pushes them.
+        let work_stack = [frame(work, lib, 20), frame(main, app, 10)];
+        let alloc_stack = [frame(alloc, lib, 30), frame(main, app, 10)];
+        builder.add_ffi_sample(&work_stack, &values(300, 3, 100, 1));
+        builder.add_ffi_sample(&alloc_stack, &values(0, 0, 200, 2));
+        builder.add_ffi_sample(&work_stack, &values(0, 0, 50, 1));
 
-        let kept = strings.add("some.module:some_function");
-        let len_before = strings.set.len();
+        let profile = builder
+            .take_compacted_profile_and_reset(&shared, HEAP_SAMPLE_SIZE, &ten_seconds())
+            .expect("a profile with two stacks");
+        let (profile, _) = uploaded(profile);
 
-        builder.set_profile_type(&mut strings, 512 * 1024);
-        builder.add_ffi_sample(&[frame(kept.index, 2, 10)], &values(300, 2, 100, 1));
-        builder
-            .take_profile_and_reset(&strings, &time_range)
+        assert_eq!(
+            samples(&profile),
+            [
+                (
+                    vec![("main", "app.py", 10), ("alloc", "lib.py", 30)],
+                    vec![2, 200, 0, 0],
+                    vec![]
+                ),
+                (
+                    vec![("main", "app.py", 10), ("work", "lib.py", 20)],
+                    vec![2, 150, 3, 300],
+                    vec![]
+                ),
+            ],
+            "{profile:#?}"
+        );
+        assert_eq!(
+            memory_profile_type(&profile),
+            (
+                MEMORY_SAMPLE_TYPES.to_vec(),
+                ("space", "bytes"),
+                HEAP_SAMPLE_SIZE as i64
+            ),
+            "{profile:#?}"
+        );
+        assert_eq!(profile.duration_nanos, 10_000_000_000);
+        // Function strings in the order the functions were first seen, then
+        // the profile type. Each string once, nothing unreferenced.
+        assert_eq!(
+            profile.string_table,
+            [
+                "",
+                "work",
+                "lib.py",
+                "main",
+                "app.py",
+                "alloc",
+                "alloc_objects",
+                "count",
+                "alloc_space",
+                "bytes",
+                "inuse_objects",
+                "inuse_space",
+                "space",
+            ],
+            "{profile:#?}"
+        );
+        assert_eq!(shared.len(), shared_len, "the shared table is only read");
+    }
+
+    #[test]
+    fn compacted_profile_size_does_not_grow_with_the_shared_table() {
+        // The memory profiler re-exports a live heap sample in every upload
+        // window with the IDs it got at allocation time, while new modules
+        // keep adding strings to the shared table.
+        let mut shared = StringTable::new();
+        let main = shared.add("main").index;
+        let work = shared.add("work").index;
+        let app = shared.add("app.py").index;
+        let live = [frame(work, app, 20), frame(main, app, 10)];
+
+        let mut builder = PProfBuilder::<MemoryProfile>::new();
+        let mut upload_size = None;
+        for window in 0..10 {
+            for i in 0..100 {
+                shared.add(&format!("window_{window}.module_{i}:function"));
+            }
+            builder.add_ffi_sample(&live, &values(4096, 1, 0, 0));
+            let profile = builder
+                .take_compacted_profile_and_reset(&shared, HEAP_SAMPLE_SIZE, &ten_seconds())
+                .expect("the live heap sample");
+            let (profile, size) = uploaded(profile);
+            assert_eq!(
+                samples(&profile),
+                [(
+                    vec![("main", "app.py", 10), ("work", "app.py", 20)],
+                    vec![0, 0, 1, 4096],
+                    vec![]
+                )],
+                "window {window}: {profile:#?}"
+            );
+            assert_eq!(profile.string_table.len(), 11, "window {window}");
+            assert_eq!(
+                size,
+                *upload_size.get_or_insert(size),
+                "window {window}: {profile:#?}"
+            );
+        }
+        assert_eq!(shared.len(), 4 + 10 * 100);
+        assert_eq!(shared.get(&StringID { index: work }), Some("work"));
+    }
+
+    #[test]
+    fn compacted_profile_remaps_labels_and_a_preset_profile_type() {
+        let mut shared = StringTable::new();
+        shared.add("unreferenced");
+        let mut builder = PProfBuilder::<PySpyProfile>::new();
+        // The py-spy builder scales sample values by the period, so its type
+        // is set before the samples, in the shared table.
+        builder.set_profile_type(&mut shared, 100);
+        builder.add_stacktrace(
+            &mut shared,
+            [("work", "app.py", 20), ("main", "app.py", 10)],
+            [("thread_name", "worker"), ("span", "42")],
+            3,
+        );
+        builder.add_stacktrace(
+            &mut shared,
+            [("main", "app.py", 10)],
+            [("thread_name", "main")],
+            1,
+        );
+
+        let profile = builder
+            .take_compacted_profile_and_reset(&shared, 100, &ten_seconds())
+            .expect("a profile with two samples");
+        let (profile, _) = uploaded(profile);
+
+        assert_eq!(
+            samples(&profile),
+            [
+                (
+                    vec![("main", "app.py", 10)],
+                    vec![10_000_000],
+                    vec![("thread_name", "main")]
+                ),
+                (
+                    vec![("main", "app.py", 10), ("work", "app.py", 20)],
+                    vec![30_000_000],
+                    vec![("thread_name", "worker"), ("span", "42")]
+                ),
+            ],
+            "{profile:#?}"
+        );
+        let string = |id: i64| profile.string_table[id as usize].as_str();
+        let sample_type: Vec<_> = profile
+            .sample_type
+            .iter()
+            .map(|t| (string(t.r#type), string(t.unit)))
+            .collect();
+        assert_eq!(sample_type, [("cpu", "nanoseconds")], "{profile:#?}");
+        assert!(
+            !profile.string_table.iter().any(|s| s == "unreferenced"),
+            "{profile:#?}"
+        );
+        let mut distinct = profile.string_table.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), profile.string_table.len(), "{profile:#?}");
+    }
+
+    #[test]
+    fn compacted_profile_maps_unknown_ids_to_the_empty_string() {
+        let mut shared = StringTable::new();
+        let main = shared.add("main").index;
+        let mut builder = PProfBuilder::<MemoryProfile>::new();
+        builder.add_ffi_sample(&[frame(main + 100, main, 10)], &values(0, 0, 100, 1));
+
+        let profile = builder
+            .take_compacted_profile_and_reset(&shared, HEAP_SAMPLE_SIZE, &ten_seconds())
             .expect("a profile with one sample");
+        let (profile, _) = uploaded(profile);
 
-        // The table only ever grows here. set_memory_profile_type adds seven
-        // distinct strings -- alloc_objects, alloc_space, inuse_objects,
-        // inuse_space, count, bytes, space -- with "count" and "bytes" reused
-        // across the four value types rather than re-added.
-        assert_eq!(strings.set.len(), len_before + 7);
-        assert_eq!(strings.add("some.module:some_function").index, kept.index);
+        assert_eq!(
+            samples(&profile),
+            [(vec![("", "main", 10)], vec![1, 100, 0, 0], vec![])],
+            "{profile:#?}"
+        );
+    }
+
+    #[test]
+    fn compacted_take_leaves_the_shared_table_intact() {
+        // The shared table must survive every upload window: indices handed
+        // out to C++ in one window still have to resolve in the next, because
+        // live tracebacks keep holding them. dump_pprof is feature-gated and
+        // needs Python attached, so the property is tested directly here.
+        let mut builder = PProfBuilder::<MemoryProfile>::new();
+        let mut shared = StringTable::new();
+        let kept = shared.add("some.module:some_function");
+        let len_before = shared.len();
+
+        builder.add_ffi_sample(&[frame(kept.index, 0, 10)], &values(300, 2, 100, 1));
+        builder
+            .take_compacted_profile_and_reset(&shared, HEAP_SAMPLE_SIZE, &ten_seconds())
+            .expect("a profile with one sample");
+        assert!(
+            builder
+                .take_compacted_profile_and_reset(&shared, HEAP_SAMPLE_SIZE, &ten_seconds())
+                .is_none(),
+            "the builder is reset"
+        );
+
+        // The profile type goes to the profile's own table, not to this one.
+        assert_eq!(shared.len(), len_before);
+        assert_eq!(shared.add("some.module:some_function"), kept);
     }
 
     #[test]
