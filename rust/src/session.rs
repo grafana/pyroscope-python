@@ -2,7 +2,6 @@ use std::{
     io::Write,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 use crate::encode::r#gen::push::{PushRequest, RawProfileSeries, RawSample};
@@ -12,11 +11,11 @@ use crate::{
     Result,
     backend::{ReportBatch, ReportData},
     encode::pprof::encode_reports,
+    http::{self, Client},
     pyroscope::PyroscopeConfig,
 };
 use libflate::gzip::Encoder;
 use prost::Message;
-use reqwest::Url;
 use uuid::Uuid;
 
 const LOG_TAG: &str = "Pyroscope::Session";
@@ -49,7 +48,7 @@ pub struct SessionManager {
 
 impl SessionManager {
     /// Create a new SessionManager
-    pub fn new(client: reqwest::blocking::Client) -> Self {
+    pub fn new(client: Client) -> Self {
         log::info!(target: LOG_TAG, "Creating SessionManager");
 
         // Create a channel for sending and receiving sessions
@@ -108,7 +107,7 @@ impl Session {
         }
     }
 
-    fn push(self, client: &reqwest::blocking::Client) -> Result<()> {
+    fn push(self, client: &Client) -> Result<()> {
         log::info!(target: LOG_TAG, "Sending Session: {:?} ", self.time_range);
 
         let mut req = PushRequest {
@@ -138,53 +137,40 @@ impl Session {
 
         let req = Self::gzip(&req.encode_to_vec())?;
 
-        let mut url = Url::parse(&self.config.url)?;
-        url.path_segments_mut()
-            .unwrap()
-            .push("push.v1.PusherService")
-            .push("Push");
-
-        let mut req_builder = client
-            .post(url.as_str())
-            .header(
-                "User-Agent",
-                format!(
-                    "pyroscope-rs/{}/{} reqwest",
-                    self.config.spy_name, self.config.spy_version
-                ),
-            )
-            .header("Content-Type", "application/proto")
-            .header("Content-Encoding", "gzip");
-
+        let (url, url_auth) = http::push_url(&self.config.url)?;
+        let mut headers = Vec::with_capacity(6 + self.config.http_headers.len());
+        if let Some(auth) = url_auth {
+            headers.push(("Authorization".to_string(), auth));
+        }
+        headers.push((
+            "User-Agent".to_string(),
+            format!(
+                "pyroscope-rs/{}/{} ureq",
+                self.config.spy_name, self.config.spy_version
+            ),
+        ));
+        headers.push(("Content-Type".to_string(), "application/proto".to_string()));
+        headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
         if let Some(basic_auth) = &self.config.basic_auth {
-            req_builder = req_builder.basic_auth(
-                basic_auth.username.clone(),
-                Some(basic_auth.password.clone()),
-            );
+            headers.push((
+                "Authorization".to_string(),
+                http::basic_auth(&basic_auth.username, Some(&basic_auth.password)),
+            ));
         }
         if let Some(tenant_id) = &self.config.tenant_id {
-            req_builder = req_builder.header("X-Scope-OrgID", tenant_id);
+            headers.push(("X-Scope-OrgID".to_string(), tenant_id.clone()));
         }
         for (k, v) in &self.config.http_headers {
-            req_builder = req_builder.header(k, v);
+            headers.push((k.clone(), v.clone()));
         }
 
-        let mut response = req_builder
-            .body(req)
-            .timeout(Duration::from_secs(10))
-            .send()?;
-
+        let response = client.post(url, headers, &req)?;
         let status = response.status();
-
+        let mut body = response.into_body();
         if status.is_success() {
-            let mut sink = std::io::sink();
-            _ = response.copy_to(&mut sink);
+            _ = std::io::copy(&mut body.as_reader(), &mut std::io::sink());
         } else {
-            let resp = response.text();
-            let resp = match &resp {
-                Ok(t) => t,
-                Err(_) => "",
-            };
+            let resp = body.read_to_string().unwrap_or_default();
             log::error!(target: LOG_TAG, "Sending Session failed {} {}", status.as_u16(), resp);
         }
         Ok(())

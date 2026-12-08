@@ -45,9 +45,10 @@ pretty_env_logger = "0.5"
 log = "0.4"
 libc = "0.2"
 thiserror = "2.0"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "query", "native-tls"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+percent-encoding = "2.3"
 uuid = { version = "1.20.0", features = ["v4"] }
-url = "2.2.2"
 libflate = "2.1.0"
 prost = "0.14"
 lazy_static = "1.5.0"

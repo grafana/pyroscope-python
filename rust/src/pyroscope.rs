@@ -180,11 +180,7 @@ impl PyroscopeAgentBuilder {
         }
     }
 
-    pub fn build(
-        self,
-        py: Python<'_>,
-        http_client: reqwest::blocking::Client,
-    ) -> Result<PyroscopeAgent> {
+    pub fn build(self, py: Python<'_>, http_client: crate::http::Client) -> Result<PyroscopeAgent> {
         let config = self.config;
 
         // Set Global Tags
