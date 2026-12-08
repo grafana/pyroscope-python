@@ -6,9 +6,12 @@ mod time_range;
 pub use time_range::TimeRange;
 
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
+// hashbrown's default hasher (foldhash) rather than std's SipHash: the keys
+// are small ids the profilers produce, not attacker-chosen data, and every
+// frame of every sample is looked up twice.
+use hashbrown::HashMap;
 use hashbrown::hash_map::EntryRef;
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// What a `PProfBuilder` is building: the sample types it emits, and the value
