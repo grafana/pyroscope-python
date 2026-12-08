@@ -5,7 +5,14 @@ description = "Pyroscope Python integration"
 authors = [
     {name = "Tolya Korniltsev",email = "anatoly.korniltsev@grafana.com"}
 ]
-license-files = [ "LICENSE" ]
+license-files = [
+    "LICENSE",
+    # The memory profiler is derived from dd-trace-py (Apache-2.0 OR BSD-3-Clause).
+    "rust/src/memory/LICENSE",
+    "rust/src/memory/LICENSE.Apache",
+    "rust/src/memory/LICENSE.BSD3",
+    "rust/src/memory/NOTICE",
+]
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -37,4 +44,4 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [tool.ruff]
-extend-exclude = ["dd-trace-py", "py-spy"]
+extend-exclude = ["py-spy"]

@@ -659,8 +659,9 @@ mod tests {
     #[test]
     fn take_profile_and_reset_leaves_the_string_table_intact() {
         // The master table is shared by every profiler and must survive every
-        // upload window: indices handed out to C++ in one window still have to
-        // resolve in the next, because live tracebacks keep holding them.
+        // upload window: indices handed out to the memory profiler in one
+        // window still have to resolve in the next, because live tracebacks
+        // keep holding them.
         // dump_pprof is feature-gated and needs Python attached, so the
         // property is tested directly here.
         let mut builder = PProfBuilder::<MemoryProfile>::new();

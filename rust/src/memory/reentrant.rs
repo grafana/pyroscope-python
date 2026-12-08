@@ -6,13 +6,12 @@
 //! used to prevent reentrant heap tracking (which would corrupt the heap
 //! tracker's data structures) and to detect reentrant calls in assert builds.
 //!
-//! The C++ allocator hooks that are not ported yet read the flag through
-//! `pyroscope_memalloc_on_thread` (declared in `rust/include/pyroscope_ffi.h`)
-//! in assert builds.
+//! In assert builds, the free hook ([`super::alloc`]) also reads the flag, to
+//! detect a free from inside the malloc hook.
 //!
 //! # Thread-local storage
 //!
-//! dd pins the C++ flag to the global-dynamic TLS model: the most general
+//! dd pins its C++ flag to the global-dynamic TLS model: the most general
 //! model, always correct (if not always the fastest) for a library that an
 //! executable `dlopen`s, as the interpreter does with `pyroscope._native`.
 //! The toolchain picks it for a shared library anyway, but dd was bitten by
@@ -101,16 +100,27 @@ impl Drop for ReentrantGuard {
 /// so only `write(2)` and `abort`: no formatting, no panic.
 #[cold]
 fn abort_malloc_reentry() -> ! {
-    const MSG: &[u8] = b"[memalloc] FATAL: reentrant allocator hook detected: malloc -> malloc\n";
+    abort_reentry(b"[memalloc] FATAL: reentrant allocator hook detected: malloc -> malloc\n")
+}
+
+/// dd's `_memalloc_abort_free_reentry`: the free hook ran while the malloc
+/// hook was running on this thread. Assert builds only, see
+/// `super::alloc::memalloc_free`.
+#[cold]
+pub(super) fn abort_free_reentry() -> ! {
+    abort_reentry(b"[memalloc] FATAL: reentrant allocator hook detected: malloc -> free\n")
+}
+
+fn abort_reentry(msg: &[u8]) -> ! {
     // SAFETY: writes a static buffer to stderr. The result is ignored, as in dd.
-    let _ = unsafe { libc::write(libc::STDERR_FILENO, MSG.as_ptr().cast(), MSG.len()) };
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
     std::process::abort()
 }
 
 /// Whether the allocator hook flag is set on the calling thread (dd reads
 /// `_MEMALLOC_ON_THREAD` directly).
-#[unsafe(no_mangle)]
-pub extern "C" fn pyroscope_memalloc_on_thread() -> bool {
+#[inline]
+pub(super) fn memalloc_on_thread() -> bool {
     MEMALLOC_ON_THREAD.get()
 }
 
@@ -121,22 +131,18 @@ mod tests {
     // libtest runs every test on a fresh thread, so each starts with the flag
     // clear; the tests assert that rather than rely on it.
 
-    fn on_thread() -> bool {
-        MEMALLOC_ON_THREAD.get()
-    }
-
     #[test]
     fn acquire_sets_the_flag_and_drop_clears_it() {
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
         let guard = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
-        assert!(on_thread());
+        assert!(memalloc_on_thread());
         drop(guard);
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
 
         let again = ReentrantGuard::acquire().expect("released, so it acquires again");
-        assert!(on_thread());
+        assert!(memalloc_on_thread());
         drop(again);
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
     }
 
     #[test]
@@ -145,50 +151,44 @@ mod tests {
         ignore = "a nested acquire aborts in assert builds, see nested_acquire_aborts_in_assert_builds"
     )]
     fn nested_acquire_does_not_acquire_or_release() {
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
         let outer = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
 
         assert!(ReentrantGuard::acquire().is_none());
         assert!(
-            on_thread(),
+            memalloc_on_thread(),
             "a failed acquire must not release the outer guard's flag"
         );
 
         drop(outer);
-        assert!(!on_thread(), "the owner releases the flag");
-    }
-
-    #[test]
-    fn ffi_reads_the_flag() {
-        assert!(!pyroscope_memalloc_on_thread());
-        let guard = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
-        assert!(pyroscope_memalloc_on_thread());
-        drop(guard);
-        assert!(!pyroscope_memalloc_on_thread());
+        assert!(!memalloc_on_thread(), "the owner releases the flag");
     }
 
     #[test]
     fn flag_is_per_thread() {
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
         let guard = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
 
         std::thread::spawn(|| {
-            assert!(!on_thread(), "a new thread starts with the flag clear");
+            assert!(
+                !memalloc_on_thread(),
+                "a new thread starts with the flag clear"
+            );
             let guard = ReentrantGuard::acquire()
                 .expect("another thread's guard does not block this thread");
-            assert!(on_thread());
+            assert!(memalloc_on_thread());
             drop(guard);
-            assert!(!on_thread());
+            assert!(!memalloc_on_thread());
         })
         .join()
         .unwrap();
 
         assert!(
-            on_thread(),
+            memalloc_on_thread(),
             "another thread's release does not clear this thread's flag"
         );
         drop(guard);
-        assert!(!on_thread());
+        assert!(!memalloc_on_thread());
     }
 
     /// Assert builds abort on a nested acquire, with dd's message. The nested

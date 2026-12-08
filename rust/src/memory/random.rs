@@ -28,7 +28,7 @@
 //!    `generate_canonical`. The reference values are from x86-64 without FMA,
 //!    like the x86-64 wheel builds.
 //!
-//! The C++ was built against libc++ on macOS (`rust/build.rs`), a different
+//! The C++ heap tracker was built against libc++ on macOS, a different
 //! `<random>` implementation; this port follows libstdc++ on every platform.
 
 /// `std::minstd_rand`: `std::linear_congruential_engine<std::uint_fast32_t,

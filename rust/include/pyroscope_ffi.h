@@ -10,19 +10,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/*
- The maximum heap sample size (dd: `UINT32_MAX`). dd's comment says it is
- the maximum value a `heap_tracker_t.allocated_memory` can store; that
- counter is 64 bits wide now, the bound is the 32-bit sampling target.
- */
-#define MAX_HEAP_SAMPLE_SIZE UINT32_MAX
-
-/*
- The maximum number of frames we can collect for a traceback.
- Limited by the backend's maximum accepted frame count.
- */
-#define TRACEBACK_MAX_NFRAME 600
-
 typedef enum {
   PprofBuilderType_Memory,
 } PprofBuilderType;
@@ -57,43 +44,6 @@ void pyroscope_push_sample(PprofBuilderType builder_type,
                            const FFIFrame *frames,
                            uintptr_t len,
                            const FFISampleValues *values);
-
-/*
- Create the heap tracker, unless it exists. Returns whether it did.
- Unsafe: needs the GIL.
- */
-bool memalloc_heap_tracker_init_no_cpython(uint32_t sample_size);
-
-/*
- Delete the heap tracker, if any. Unsafe: needs the GIL.
- */
-void memalloc_heap_tracker_deinit_no_cpython(void);
-
-/*
- Export the live heap samples. Unsafe: needs the GIL.
- */
-void memalloc_heap_no_cpython(void);
-
-/*
- Stop tracking the allocation at `ptr`, if it is tracked. Unsafe: needs
- the GIL.
- */
-void memalloc_heap_untrack_no_cpython(void *ptr);
-
-/*
- Track a memory allocation in the heap profiler: sample it or not.
- Unsafe: needs the GIL.
- */
-void memalloc_heap_track_invokes_cpython(uint16_t max_nframe,
-                                         void *ptr,
-                                         uintptr_t size,
-                                         PyMemAllocatorDomain domain);
-
-/*
- Whether the allocator hook flag is set on the calling thread (dd reads
- `_MEMALLOC_ON_THREAD` directly).
- */
-bool pyroscope_memalloc_on_thread(void);
 
 FFIInternedString pyroscope_string_table_intern_utf8(FFIStringView s);
 

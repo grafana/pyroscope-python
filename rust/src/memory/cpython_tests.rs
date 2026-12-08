@@ -31,10 +31,10 @@ static MAX_NFRAME: AtomicU16 = AtomicU16::new(128);
 const SIZE: usize = 48;
 const WEIGHTED_SIZE: usize = 4096;
 
-type Frame = (String, String, i64);
+pub(super) type Frame = (String, String, i64);
 /// An exported sample: its stack, root to leaf, and its values in profile order
 /// (alloc_objects, alloc_space, inuse_objects, inuse_space).
-type Sample = (Vec<Frame>, Vec<i64>);
+pub(super) type Sample = (Vec<Frame>, Vec<i64>);
 
 /// The values of the allocation sample `collect()` exports: the count is the
 /// weighted size over the size, truncated (4096 / 48 = 85.3).
@@ -51,7 +51,7 @@ pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Takes the memory profile through the dump path, as root-to-leaf stacks.
-fn take_samples() -> Vec<Sample> {
+pub(super) fn take_samples() -> Vec<Sample> {
     let time_range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(1)).unwrap();
     let Some(bytes) = super::dump_pprof(512 * 1024, &time_range) else {
         return Vec::new();
@@ -154,7 +154,7 @@ fn reported(text: &str) -> String {
     }
 }
 
-fn truncated() -> Frame {
+pub(super) fn truncated() -> Frame {
     ("<truncated>".into(), "<truncated>".into(), 0)
 }
 
@@ -435,15 +435,15 @@ fn heap_module(py: Python<'_>) -> Bound<'_, PyModule> {
     module
 }
 
-/// Exports the live heap samples (the dump path's `memalloc_heap_py`, which
-/// only runs while the C++ hooks are installed) and takes the profile.
+/// Exports the live heap samples (what the dump path's `memalloc_heap_py`
+/// does while the profiler is started) and takes the profile.
 fn take_heap_samples() -> Vec<Sample> {
     // SAFETY: the callers hold the GIL.
     unsafe { heap::memalloc_heap_no_cpython() };
     take_samples()
 }
 
-/// The heap tracker through the C ABI the allocator hooks call: every
+/// The heap tracker through the functions the allocator hooks call: every
 /// allocation is exported once as an allocation sample when it is sampled,
 /// and as a heap sample with every export while it is tracked.
 #[test]

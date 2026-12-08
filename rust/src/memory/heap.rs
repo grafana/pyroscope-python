@@ -1,9 +1,8 @@
 //! The heap tracker: which allocations to sample, and the live samples.
 //!
-//! Port of dd's `_memalloc_heap.{h,cpp}`. The allocator hooks, still C++
-//! (`_memalloc.cpp`), call the `extern "C"` functions at the end of this file
-//! (declared in `rust/include/pyroscope_ffi.h`) with dd's names and
-//! signatures.
+//! Port of dd's `_memalloc_heap.{h,cpp}`. The allocator hooks
+//! ([`super::alloc`]) and the profiler's start/stop call the `memalloc_heap_*`
+//! functions at the end of this file, which keep dd's names and signatures.
 //!
 //! # How heap profiler sampling works
 //!
@@ -87,11 +86,7 @@ use super::traceback::{TRACEBACK_ARRAY_MAX_COUNT, Traceback};
 /// The maximum heap sample size (dd: `UINT32_MAX`). dd's comment says it is
 /// the maximum value a `heap_tracker_t.allocated_memory` can store; that
 /// counter is 64 bits wide now, the bound is the 32-bit sampling target.
-#[allow(
-    dead_code,
-    reason = "checked by the C++ memalloc_start through the cbindgen header until it is ported"
-)]
-pub const MAX_HEAP_SAMPLE_SIZE: u32 = u32::MAX;
+pub(crate) const MAX_HEAP_SAMPLE_SIZE: u32 = u32::MAX;
 
 /// dd's seed for a sample size of 0: 2^32 / phi (golden ratio).
 const ZERO_SAMPLE_SIZE_SEED: u32 = 0x9e3779b9;
@@ -397,16 +392,18 @@ pub(crate) unsafe fn memalloc_heap_postfork_child() {
     }
 }
 
-// The C ABI of the C++ allocator hooks (_memalloc.cpp). All of them run with
-// the GIL held, as the hooks of the OBJ and MEM domains and memalloc_start /
-// memalloc_stop / memalloc_heap_py do. cbindgen copies the docs into the
-// header, so they stay short.
+// The heap tracker API of dd's _memalloc_heap.h, for the allocator hooks and
+// memalloc_start / memalloc_stop / memalloc_heap_py (super::alloc). All of
+// them need the GIL, which the hooks of the OBJ and MEM domains hold.
 
-/// Create the heap tracker, unless it exists. Returns whether it did.
-/// Unsafe: needs the GIL.
-#[unsafe(no_mangle)]
+/// dd's `memalloc_heap_tracker_init_no_cpython`: create the heap tracker,
+/// unless it exists. Returns whether it did.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL.
 #[must_use]
-pub unsafe extern "C" fn memalloc_heap_tracker_init_no_cpython(sample_size: u32) -> bool {
+pub(crate) unsafe fn memalloc_heap_tracker_init_no_cpython(sample_size: u32) -> bool {
     // TODO(dsn): what should we do if this was already initialized?
     // SAFETY: the caller holds the GIL; creating the tracker only allocates
     // with the Rust allocator.
@@ -422,9 +419,13 @@ pub unsafe extern "C" fn memalloc_heap_tracker_init_no_cpython(sample_size: u32)
     }
 }
 
-/// Delete the heap tracker, if any. Unsafe: needs the GIL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memalloc_heap_tracker_deinit_no_cpython() {
+/// dd's `memalloc_heap_tracker_deinit_no_cpython`: delete the heap tracker,
+/// if any.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL.
+pub(crate) unsafe fn memalloc_heap_tracker_deinit_no_cpython() {
     // Clear the instance first and drop the old one outside the critical
     // section, so that if the drop released the GIL (it does not: it only
     // frees Rust memory), None would be the sentinel.
@@ -433,9 +434,12 @@ pub unsafe extern "C" fn memalloc_heap_tracker_deinit_no_cpython() {
     drop(old_instance);
 }
 
-/// Export the live heap samples. Unsafe: needs the GIL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memalloc_heap_no_cpython() {
+/// dd's `memalloc_heap_no_cpython`: export the live heap samples.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL.
+pub(crate) unsafe fn memalloc_heap_no_cpython() {
     // SAFETY: the caller holds the GIL; see export_heap_no_cpython.
     unsafe {
         HEAP_TRACKER.with(|instance| {
@@ -446,10 +450,13 @@ pub unsafe extern "C" fn memalloc_heap_no_cpython() {
     }
 }
 
-/// Stop tracking the allocation at `ptr`, if it is tracked. Unsafe: needs
-/// the GIL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
+/// dd's `memalloc_heap_untrack_no_cpython`: stop tracking the allocation at
+/// `ptr`, if it is tracked.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL.
+pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
     // SAFETY: the caller holds the GIL; untrack_no_cpython makes no CPython
     // call.
     unsafe {
@@ -461,10 +468,14 @@ pub unsafe extern "C" fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
     }
 }
 
-/// Track a memory allocation in the heap profiler: sample it or not.
-/// Unsafe: needs the GIL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memalloc_heap_track_invokes_cpython(
+/// dd's `memalloc_heap_track_invokes_cpython`: track a memory allocation in
+/// the heap profiler: sample it or not.
+///
+/// # Safety
+///
+/// The calling thread holds the GIL, and no reference into GIL-protected
+/// state of the memory profiler is alive (this may collect a traceback).
+pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
     max_nframe: u16,
     ptr: *mut c_void,
     size: usize,

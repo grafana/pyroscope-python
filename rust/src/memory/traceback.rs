@@ -23,11 +23,7 @@ use crate::encode::pprof::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
 
 /// The maximum number of frames we can collect for a traceback.
 /// Limited by the backend's maximum accepted frame count.
-#[allow(
-    dead_code,
-    reason = "checked by the C++ hooks through the cbindgen header until they are ported"
-)]
-pub const TRACEBACK_MAX_NFRAME: u16 = 600;
+pub(crate) const TRACEBACK_MAX_NFRAME: u16 = 600;
 
 /// Hard cap on raw frame-chain traversal.
 /// Keep this separate from [`TRACEBACK_MAX_NFRAME`] so skipped or malformed frames
