@@ -15,35 +15,47 @@
 
 /// dd's `read_varint`: reads the unsigned varint whose first byte follows `table[*i]`,
 /// leaving `*i` at its last byte. Returns 0, without reading, at the end of the table.
-fn read_varint(table: &[u8], i: &mut isize) -> u32 {
-    // Slices never exceed isize::MAX bytes.
-    let guard = table.len() as isize - 1;
-    if *i >= guard {
+///
+/// Inlined, as dd's header functions are (GCC inlines them into the parser), so
+/// that `*i` stays in a register. `get` instead of indexing: dd's guard (`*i <
+/// len - 1` before each read) is the bounds check.
+#[inline(always)]
+fn read_varint(table: &[u8], i: &mut usize) -> u32 {
+    // The index of the byte to read. *i < table.len() <= isize::MAX, so this
+    // does not overflow.
+    let mut j = *i + 1;
+    let Some(&first) = table.get(j) else {
         return 0;
-    }
+    };
 
     // Accumulate in 64 bits in case the data we read is malformed, a 32 bit
     // accumulator could overflow on the << shift before we check for overflow.
-    *i += 1;
-    let mut val = u64::from(table[*i as usize] & 63);
+    let mut val = u64::from(first & 63);
+    let mut byte = first;
     let mut shift: u32 = 0;
-    while *i < guard && table[*i as usize] & 64 != 0 {
+    while byte & 64 != 0 {
+        let Some(&next) = table.get(j + 1) else {
+            break;
+        };
         shift += 6;
 
         if shift >= 32 {
             // Bail out on over-large varints from malformed input; advance i
             // past remaining continuation bytes to leave it in a consistent
             // state, even though callers don't rely on the value of i or reuse it.
-            while *i < guard && table[*i as usize] & 64 != 0 {
-                *i += 1;
+            while j + 1 < table.len() && table[j] & 64 != 0 {
+                j += 1;
             }
+            *i = j;
 
             return 0;
         }
 
-        *i += 1;
-        val |= u64::from(table[*i as usize] & 63) << shift;
+        j += 1;
+        val |= u64::from(next & 63) << shift;
+        byte = next;
     }
+    *i = j;
 
     // shift stays below 32, so val holds at most 36 significant bits.
     // Keep the low 32 bits for zigzag decoding; parse_linetable clamps the
@@ -54,7 +66,8 @@ fn read_varint(table: &[u8], i: &mut isize) -> u32 {
 }
 
 /// dd's `read_signed_varint`: zigzag decoding of [`read_varint`].
-fn read_signed_varint(table: &[u8], i: &mut isize) -> i32 {
+#[inline(always)]
+fn read_signed_varint(table: &[u8], i: &mut usize) -> i32 {
     let val = read_varint(table, i);
     // val >> 1 is at most i32::MAX, so these conversions are lossless.
     let magnitude = (val >> 1) as i32;
@@ -76,49 +89,54 @@ pub(crate) fn parse_linetable(table: &[u8], lasti: i32, firstlineno: i32) -> i32
     if lasti < 0 {
         return firstlineno;
     }
+    let lasti = lasti as usize;
 
     // Accumulate in a signed 64-bit value in case the data we read is malformed, a 32 bit
     // accumulator could overflow on the << shift before we check for overflow.
-    // (dd adds plainly; saturating only differs for tables of several GiB.)
+    // Plain additions, as in dd, cannot overflow it: every entry advances bc by
+    // at least 1 and the loop stops once bc passes lasti, so at most lasti + 1
+    // <= 2^31 deltas are added, each of magnitude below 2^31. For the same
+    // reason bc stays below lasti + 9.
     let mut lineno = i64::from(firstlineno);
 
     // Each entry byte: bits[2:0] = (codeunit_delta - 1), bits[6:3] = info code.
-    let len = table.len() as isize;
-    let mut i: isize = 0;
-    let mut bc: isize = 0;
-    while i < len {
-        let entry = table[i as usize];
-        bc += isize::from(entry & 7) + 1;
+    // dd's `i < len - n` tests are `i + n < len` on the unsigned index: i <
+    // len, so the sum does not overflow.
+    let len = table.len();
+    let mut i: usize = 0;
+    let mut bc: usize = 0;
+    while let Some(&entry) = table.get(i) {
+        bc += usize::from(entry & 7) + 1;
         let info_code = (entry >> 3) & 15;
         match info_code {
             // No location info
             15 => {}
             // Long form: signed varint line delta + 3 varints
             14 => {
-                lineno = lineno.saturating_add(i64::from(read_signed_varint(table, &mut i)));
+                lineno += i64::from(read_signed_varint(table, &mut i));
                 read_varint(table, &mut i); // end_line
                 read_varint(table, &mut i); // column
                 read_varint(table, &mut i); // end_column
             }
             // No column data: signed varint line delta
             13 => {
-                lineno = lineno.saturating_add(i64::from(read_signed_varint(table, &mut i)));
+                lineno += i64::from(read_signed_varint(table, &mut i));
             }
             // New lineno: delta = info_code - 10, skip 2 column bytes
             10..=12 => {
-                lineno = lineno.saturating_add(i64::from(info_code - 10));
-                if i < len - 2 {
+                lineno += i64::from(info_code - 10);
+                if i + 2 < len {
                     i += 2;
                 }
             }
             // Same line, skip 1 column byte
             _ => {
-                if i < len - 1 {
+                if i + 1 < len {
                     i += 1;
                 }
             }
         }
-        if bc > lasti as isize {
+        if bc > lasti {
             break;
         }
         i += 1;
