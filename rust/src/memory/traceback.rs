@@ -21,6 +21,7 @@
 use pyo3::ffi::{PyMemAllocatorDomain, PyThreadState};
 
 use super::frame;
+use super::gil_cell::GilCell;
 use crate::encode::interner::Interner;
 use crate::encode::pprof::{InternedFrame, MemoryProfile, PProfBuilder, StringID};
 
@@ -36,6 +37,12 @@ const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 
 /// The maximum number of traceback samples we can store in the heap profiler.
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
+
+/// Pyroscope: the buffer that every walk fills (see [`Sample::begin_walk`]),
+/// with room for the longest one: `max_nframe` frames and the truncation
+/// marker. Allocated by the first walk, and kept. The walks run with the
+/// profiled GIL, which [`GilCell`] stands for.
+static WALK_BUFFER: GilCell<Vec<InternedFrame>> = GilCell::new(Vec::new());
 
 /// The values of one sampled allocation, as `Pyroscope::Sample` held them.
 #[derive(Default)]
@@ -58,13 +65,45 @@ pub(crate) struct Sample {
 impl Sample {
     fn new(max_nframes: usize) -> Self {
         Self {
-            // Room for the frames and the truncation marker, so that neither
-            // the walk nor the export reallocates.
-            frames: Vec::with_capacity(max_nframes + 1),
+            // Pyroscope deviation: Pyroscope::Sample reserves room for
+            // max_nframes + 1 frames (the truncation marker) in every sample.
+            // That is 1.5 KB at the default 128 frames, whatever the depth,
+            // for every tracked allocation. Here a walk fills WALK_BUFFER and
+            // the sample keeps exactly its frames (see begin_walk).
+            frames: Vec::new(),
             max_nframes,
             values: SampleValues::default(),
             truncated: false,
         }
+    }
+
+    /// Pyroscope: starts a walk. Until [`Sample::end_walk`], the frames are
+    /// pushed into `buffer`, which takes the place of the sample's own,
+    /// empty, frames; it has room for `max_nframe` frames and the truncation
+    /// marker, so the walk does not reallocate.
+    fn begin_walk(&mut self, buffer: &mut Vec<InternedFrame>, max_nframe: u16) {
+        // A new sample, or one cleared when it was returned to the pool.
+        debug_assert!(self.frames.is_empty() && buffer.is_empty());
+        buffer.reserve_exact(usize::from(max_nframe) + 1);
+        std::mem::swap(&mut self.frames, buffer);
+    }
+
+    /// Pyroscope: ends a walk started with [`Sample::begin_walk`]. The sample
+    /// gets its own frames back, with the walked frames moved in, and
+    /// `buffer` is empty again.
+    ///
+    /// The frames get exactly the room they need. A new sample allocates it,
+    /// as `Pyroscope::Sample` allocated its reserve; a pooled one keeps the
+    /// room of its earlier samples and reallocates only for a deeper stack
+    /// than any of them, so a pooled sample of a stack that fits allocates
+    /// nothing, as in `Pyroscope::Sample`. (Rust allocates with libc
+    /// `malloc`, not the Python allocator, so this does not re-enter the
+    /// hooks.)
+    fn end_walk(&mut self, buffer: &mut Vec<InternedFrame>) {
+        std::mem::swap(&mut self.frames, buffer);
+        // Exactly, as `append` alone would grow the room amortized.
+        self.frames.reserve_exact(buffer.len());
+        self.frames.append(buffer);
     }
 
     fn push_frame_impl(&mut self, function_name: StringID, file_name: StringID, line: i32) {
@@ -159,6 +198,11 @@ impl Sample {
         &self.frames
     }
 
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn frames_capacity(&self) -> usize {
+        self.frames.capacity()
+    }
+
     #[cfg(test)]
     pub(crate) fn values(&self) -> &SampleValues {
         &self.values
@@ -213,8 +257,9 @@ impl Traceback {
     ///
     /// # Safety
     ///
-    /// The calling thread holds the GIL, as the allocator hooks that sample do,
-    /// and `tstate` is its attached thread state.
+    /// The calling thread holds the profiled GIL (see [`super::gil_cell`]), as
+    /// the allocator hooks that sample do, and `tstate` is its attached thread
+    /// state.
     pub(crate) unsafe fn init_sample(
         &mut self,
         size: usize,
@@ -233,8 +278,15 @@ impl Traceback {
         // push_threadinfo was a no-op (no thread labels), so its
         // PyThread_get_thread_ident / PyThread_get_thread_native_id calls had
         // no effect.
-        // SAFETY: see above.
-        unsafe { push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe, tstate) };
+        // SAFETY: the calling thread holds the profiled GIL (see above), and
+        // nothing in the walk calls into CPython or uses WALK_BUFFER.
+        unsafe {
+            WALK_BUFFER.with(|buffer| {
+                self.sample.begin_walk(buffer, max_nframe);
+                push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe, tstate);
+                self.sample.end_walk(buffer);
+            });
+        }
     }
 }
 

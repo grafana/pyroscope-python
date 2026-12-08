@@ -723,6 +723,83 @@ fn keeps_one_truncation_marker_across_exports() {
 }
 
 #[test]
+fn keeps_exactly_the_room_of_the_walked_frames() {
+    let _guard = lock();
+    Python::attach(|py| {
+        let module = module(py, "memalloc_stacks.py", "memalloc_stacks_room");
+        py.run(
+            c"def walk(depth):\n    if depth:\n        return walk(depth - 1)\n    walk_into()\n",
+            Some(&module.dict()),
+            None,
+        )
+        .unwrap();
+        /// The traceback that `walk_into` collected first, and then
+        /// re-initialized as the heap tracker does with a pooled one.
+        static WALKED: Mutex<Option<Traceback>> = Mutex::new(None);
+        #[pyfunction]
+        fn walk_into() {
+            let mut walked = WALKED.lock().unwrap();
+            match walked.as_mut() {
+                None => {
+                    *walked = Some(collect_traceback(
+                        128,
+                        PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+                    ))
+                }
+                Some(tb) => {
+                    // As the pool does when the traceback is returned.
+                    tb.sample.clear();
+                    // SAFETY: the GIL is held, so the thread state is attached.
+                    unsafe {
+                        tb.init_sample(
+                            SIZE,
+                            WEIGHTED_SIZE,
+                            128,
+                            PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+                            pyo3::ffi::PyThreadState_Get(),
+                        )
+                    }
+                }
+            }
+        }
+        module
+            .add_function(wrap_pyfunction!(walk_into, &module).unwrap())
+            .unwrap();
+        // Walks `walk(depth)`, checks its complete stack, and returns the
+        // room of the kept frames and where they are.
+        let walk = |depth: usize| {
+            module.getattr("walk").unwrap().call1((depth,)).unwrap();
+            let walked = WALKED.lock().unwrap();
+            let tb = walked.as_ref().unwrap();
+            tb.sample.export_sample();
+            // Root to leaf: the recursive calls, then the leaf's call of
+            // walk_into, cut to 128 frames with the marker on the root side.
+            let mut stack = vec![("walk".to_owned(), "<string>".to_owned(), 3); depth.min(127)];
+            stack.push(("walk".to_owned(), "<string>".to_owned(), 4));
+            if depth >= 128 {
+                stack.insert(0, truncated());
+            }
+            assert_eq!(take_samples(), vec![(stack.clone(), alloc_values())]);
+            assert_eq!(tb.sample.frames().len(), stack.len());
+            (tb.sample.frames_capacity(), tb.sample.frames().as_ptr())
+        };
+        // A new traceback gets exactly the room of its frames.
+        let (room, frames) = walk(10);
+        assert_eq!(room, 11);
+        // Re-initialized for a shallower stack, it keeps its room and its
+        // allocation.
+        assert_eq!(walk(4), (11, frames));
+        assert_eq!(walk(10), (11, frames));
+        // For a deeper one it gets exactly the room it needs.
+        assert_eq!(walk(30).0, 31);
+        // The longest walk: 128 frames and the marker.
+        assert_eq!(walk(200).0, 129);
+        assert_eq!(walk(500).0, 129);
+        *WALKED.lock().unwrap() = None;
+    });
+}
+
+#[test]
 fn reads_only_compact_ascii_strings() {
     let _guard = lock();
     Python::attach(|py| {
