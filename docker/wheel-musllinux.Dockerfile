@@ -2,6 +2,14 @@
 ARG PLATFORM=x86_64
 FROM quay.io/pypa/musllinux_1_2_${PLATFORM}:2026.10.26-1 AS builder
 ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_CONFIG_FLAGS="-ffunction-sections -fdata-sections \
+    no-legacy no-engine no-dynamic-engine no-afalgeng no-padlockeng no-capieng no-loadereng no-devcryptoeng \
+    no-quic no-dtls no-sctp no-srtp no-ssl3 no-tls1 no-tls1_1 no-nextprotoneg no-srp \
+    no-comp no-ts no-cms no-ocsp no-ct no-cmp no-http no-rfc3779 \
+    no-ec2m no-sm2 no-sm3 no-sm4 no-gost no-idea no-camellia no-aria no-seed no-bf no-cast no-des \
+    no-rc2 no-rc4 no-rc5 no-md4 no-mdc2 no-whirlpool no-rmd160 no-siphash no-scrypt no-argon2 no-blake2 \
+    no-dsa no-siv no-ocb \
+    no-ui-console no-uplink no-sslkeylog no-ssl-trace no-thread-pool no-default-thread-pool no-docs no-filenames"
 
 RUN apk add --no-cache gcc musl-dev make perl linux-headers
 RUN manylinux-install-clang -v v22.1.8.1
@@ -14,7 +22,7 @@ RUN curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${O
     -o /tmp/openssl.tar.gz \
     && tar xzf /tmp/openssl.tar.gz -C /tmp \
     && cd /tmp/openssl-${OPENSSL_VERSION} \
-    && ./config no-shared no-tests --prefix=/usr/local/openssl --openssldir=/etc/ssl \
+    && ./config no-shared no-tests ${OPENSSL_CONFIG_FLAGS} --prefix=/usr/local/openssl --openssldir=/etc/ssl \
     && make -j$(nproc) \
     && make install_sw \
     && ln -sf /usr/local/openssl/lib64 /usr/local/openssl/lib || true \

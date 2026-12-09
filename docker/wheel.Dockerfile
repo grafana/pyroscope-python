@@ -5,6 +5,14 @@ RUN manylinux-install-clang -v v22.1.8.1
 
 FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS openssl
 ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_CONFIG_FLAGS="-ffunction-sections -fdata-sections \
+    no-legacy no-engine no-dynamic-engine no-afalgeng no-padlockeng no-capieng no-loadereng no-devcryptoeng \
+    no-quic no-dtls no-sctp no-srtp no-ssl3 no-tls1 no-tls1_1 no-nextprotoneg no-srp \
+    no-comp no-ts no-cms no-ocsp no-ct no-cmp no-http no-rfc3779 \
+    no-ec2m no-sm2 no-sm3 no-sm4 no-gost no-idea no-camellia no-aria no-seed no-bf no-cast no-des \
+    no-rc2 no-rc4 no-rc5 no-md4 no-mdc2 no-whirlpool no-rmd160 no-siphash no-scrypt no-argon2 no-blake2 \
+    no-dsa no-siv no-ocb \
+    no-ui-console no-uplink no-sslkeylog no-ssl-trace no-thread-pool no-default-thread-pool no-docs no-filenames"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends perl make curl ca-certificates \
@@ -22,7 +30,7 @@ RUN --mount=type=bind,from=manylinux,source=/opt/clang,target=/opt/clang \
     -o /tmp/openssl.tar.gz \
     && tar xzf /tmp/openssl.tar.gz -C /tmp \
     && cd /tmp/openssl-${OPENSSL_VERSION} \
-    && ./config no-shared no-tests --prefix=/usr/local/openssl --openssldir=/etc/ssl \
+    && ./config no-shared no-tests ${OPENSSL_CONFIG_FLAGS} --prefix=/usr/local/openssl --openssldir=/etc/ssl \
     && make -j$(nproc) build_libs \
     && make install_dev \
     && ln -sf /usr/local/openssl/lib64 /usr/local/openssl/lib || true \
