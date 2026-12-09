@@ -2,10 +2,11 @@
 //!
 //! A [`Traceback`] is created (or reused from the heap tracker's pool) for every
 //! sampled allocation, inside the allocator hook. It walks the current thread's
-//! Python frames with direct struct reads (see [`super::frame`]), interns the
-//! names, and holds the frames and the allocation's values until the heap
-//! tracker exports them: once right away as an allocation sample, and with every
-//! heap profile while the allocation is live.
+//! Python frames with `pyroscope-python-unwind`, resolves them with
+//! `pyroscope-python-resolve`, both reading with plain loads ([`Direct`]),
+//! interns the names, and holds the frames and the allocation's values until the
+//! heap tracker exports them: once right away as an allocation sample, and with
+//! every heap profile while the allocation is live.
 //!
 //! Interning and exporting take the string-table and profile-builder locks, one
 //! at a time and never nested, and only allocate with the Rust allocator (libc
@@ -14,8 +15,9 @@
 //! profile-builder lock once for all its samples.
 
 use pyo3::ffi::{PyMemAllocatorDomain, PyThreadState};
+use pyroscope_python_resolve::{self as resolve, Direct, Lines, PYO3Types, Resolver};
+use pyroscope_python_unwind::{self as unwind, Frame};
 
-use super::frame;
 use super::gil_cell::GilCell;
 use crate::encode::interner::Interner;
 use crate::encode::pprof::{InternedFrame, MemoryProfile, PProfBuilder, StringID};
@@ -31,11 +33,15 @@ const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 /// The maximum number of traceback samples we can store in the heap profiler.
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
-/// The buffer that every walk fills (see [`Sample::begin_walk`]), with room
-/// for the longest one: `max_nframe` frames and the truncation marker.
-/// Allocated by the first walk, and kept. The walks run with the profiled GIL,
-/// which [`GilCell`] stands for.
-static WALK_BUFFER: GilCell<Vec<InternedFrame>> = GilCell::new(Vec::new());
+/// What every walk reuses: room for the longest one, and the resolver's
+/// buffers. Created by the first walk, and kept. The walks run with the
+/// profiled GIL, which [`GilCell`] stands for.
+static WALK: GilCell<Option<Walk>> = GilCell::new(None);
+
+struct Walk {
+    frames: Vec<Frame>,
+    resolver: Resolver<PYO3Types, Direct>,
+}
 
 /// The values of one sampled allocation.
 #[derive(Default)]
@@ -49,89 +55,24 @@ pub(crate) struct SampleValues {
 /// Interned frames, innermost first, and the values of one sampled allocation.
 pub(crate) struct Sample {
     frames: Vec<InternedFrame>,
-    max_nframes: usize,
     values: SampleValues,
-    truncated: bool,
 }
 
 impl Sample {
-    fn new(max_nframes: usize) -> Self {
+    fn new() -> Self {
         Self {
-            // No reserve: a walk fills WALK_BUFFER, and the sample keeps
-            // exactly its frames (see end_walk).
+            // No reserve: a walk reserves exactly its frames.
             frames: Vec::new(),
-            max_nframes,
             values: SampleValues::default(),
-            truncated: false,
         }
     }
 
-    /// Starts a walk. Until [`Sample::end_walk`], the frames are pushed into
-    /// `buffer`, which takes the place of the sample's own, empty, frames; it
-    /// has room for `max_nframe` frames and the truncation marker, so the walk
-    /// does not reallocate.
-    fn begin_walk(&mut self, buffer: &mut Vec<InternedFrame>, max_nframe: u16) {
-        // A new sample, or one cleared when it was returned to the pool.
-        debug_assert!(self.frames.is_empty() && buffer.is_empty());
-        buffer.reserve_exact(usize::from(max_nframe) + 1);
-        std::mem::swap(&mut self.frames, buffer);
-    }
-
-    /// Ends a walk started with [`Sample::begin_walk`]. The sample gets its
-    /// own frames back, with the walked frames moved in, and `buffer` is
-    /// empty again.
-    ///
-    /// The frames get exactly the room they need, which keeps tracked samples
-    /// small. A pooled sample keeps the room of its earlier samples and
-    /// reallocates only for a deeper stack than any of them. (Rust allocates
-    /// with libc `malloc`, so this does not re-enter the hooks.)
-    fn end_walk(&mut self, buffer: &mut Vec<InternedFrame>) {
-        std::mem::swap(&mut self.frames, buffer);
-        // Exactly, as `append` alone would grow the room amortized.
-        self.frames.reserve_exact(buffer.len());
-        self.frames.append(buffer);
-    }
-
-    fn push_frame_impl(&mut self, function_name: StringID, file_name: StringID, line: i32) {
+    fn push_frame(&mut self, function_name: StringID, file_name: StringID, line: i32) {
         self.frames.push(InternedFrame {
             function_name,
             file_name,
             line,
         });
-    }
-
-    /// Interns the names with `strings` and appends a frame, or records the
-    /// drop once the frame buffer is full.
-    fn push_frame(
-        &mut self,
-        strings: &mut Interner,
-        function_name: &str,
-        file_name: &str,
-        line: i32,
-    ) {
-        if self.frames.len() >= self.max_nframes {
-            self.incr_dropped_frames();
-            return;
-        }
-        let function_name = strings.intern(function_name);
-        let file_name = strings.intern(file_name);
-        self.push_frame_impl(function_name, file_name, line);
-    }
-
-    /// Ends a walk: after a truncated one, appends the countless
-    /// `<truncated>` frame on the root side, once.
-    ///
-    /// The walk appends it, with its string-table lock, so that exports
-    /// intern nothing: the heap export can then hold the profile builder's
-    /// lock for all its samples, which the lock order (string table first)
-    /// would not allow if it interned.
-    fn push_truncation_marker(&mut self, strings: &mut Interner) {
-        if self.truncated {
-            const MARKER: &str = "<truncated>";
-            let id = strings.intern(MARKER);
-            self.push_frame_impl(id, id, 0);
-            self.truncated = false;
-        }
     }
 
     pub(crate) fn push_alloc(&mut self, size: usize, count: usize) {
@@ -152,7 +93,6 @@ impl Sample {
     pub(crate) fn clear(&mut self) {
         self.values = SampleValues::default();
         self.frames.clear();
-        self.truncated = false;
     }
 
     /// Pushes the frames and values to the memory profile. A sample without
@@ -170,11 +110,6 @@ impl Sample {
         super::add_sample(pb, &self.frames, &self.values);
     }
 
-    /// Frames were dropped: see [`Sample::push_truncation_marker`].
-    fn incr_dropped_frames(&mut self) {
-        self.truncated = true;
-    }
-
     #[cfg(all(test, not(miri)))]
     pub(crate) fn frames(&self) -> &[InternedFrame] {
         &self.frames
@@ -188,11 +123,6 @@ impl Sample {
     #[cfg(test)]
     pub(crate) fn values(&self) -> &SampleValues {
         &self.values
-    }
-
-    #[cfg(all(test, not(miri)))]
-    pub(crate) fn truncated(&self) -> bool {
-        self.truncated
     }
 }
 
@@ -216,7 +146,7 @@ impl Traceback {
         tstate: *mut PyThreadState,
     ) -> Self {
         let mut tb = Self {
-            sample: Sample::new(max_nframe.into()),
+            sample: Sample::new(),
         };
         if max_nframe == 0 {
             return tb;
@@ -249,12 +179,14 @@ impl Traceback {
         let _ = domain;
 
         // SAFETY: the calling thread holds the profiled GIL (see above), and
-        // nothing in the walk calls into CPython or uses WALK_BUFFER.
+        // nothing in the walk calls into CPython or uses WALK.
         unsafe {
-            WALK_BUFFER.with(|buffer| {
-                self.sample.begin_walk(buffer, max_nframe);
-                push_stacktrace_to_sample_no_refcount(&mut self.sample, max_nframe, tstate);
-                self.sample.end_walk(buffer);
+            WALK.with(|walk| {
+                let walk = walk.get_or_insert_with(|| Walk {
+                    frames: Vec::new(),
+                    resolver: Resolver::new(LINES),
+                });
+                walk.push_frames(&mut self.sample, max_nframe, tstate);
             });
         }
     }
@@ -270,62 +202,99 @@ pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
     scaled_count as usize
 }
 
-/// Pushes the frames of `tstate` to the sample, innermost first.
-///
-/// The frames are read directly (see [`super::frame`]), not with
-/// `PyThreadState_GetFrame()` / `PyFrame_GetBack()` / `PyFrame_GetCode()`:
-/// those return new references, and inside an allocator hook their INCREF /
-/// DECREF pairs can themselves allocate or free.
+impl Walk {
+    /// Pushes the frames of `tstate` to the sample, innermost first, at most
+    /// `max_nframe` of them, with the countless `<truncated>` frame on the
+    /// root side if the walk stopped before the end of the chain. A walk that
+    /// finds no frame pushes a placeholder, so that the sample is kept.
+    ///
+    /// The frames are read directly, not with `PyThreadState_GetFrame()` /
+    /// `PyFrame_GetBack()` / `PyFrame_GetCode()`: those return new references,
+    /// and inside an allocator hook their INCREF / DECREF pairs can themselves
+    /// allocate or free.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread holds the GIL, and `tstate` is its attached thread
+    /// state.
+    unsafe fn push_frames(
+        &mut self,
+        sample: &mut Sample,
+        max_nframe: u16,
+        tstate: *mut PyThreadState,
+    ) {
+        // A new sample, or one cleared when it was returned to the pool.
+        debug_assert!(sample.frames.is_empty());
+        let max_nframe = usize::from(max_nframe);
+        if self.frames.len() < max_nframe {
+            self.frames.resize(max_nframe, Frame::default());
+        }
+        // SAFETY (the walk and every resolution below): the GIL is held and
+        // tstate is this thread's, so its frame chain does not change, and
+        // every frame on it keeps its code object, with the code's names and
+        // line table, alive and unchanged.
+        let stack = unsafe {
+            unwind::unwind_thread_state::<Direct, TRACEBACK_MAX_WALKED_NFRAME>(
+                tstate as usize,
+                &mut self.frames[..max_nframe],
+            )
+        };
+        // One string-table lock for the whole walk. Nothing in the walk takes
+        // another lock or calls into CPython.
+        let mut strings = Interner::lock();
+        let stack = match stack {
+            Ok(stack) => stack,
+            Err(unwind::Error::NoThreadState | unwind::Error::EmptyStack) => {
+                let id = strings.intern("<no Python frames>");
+                sample.push_frame(id, strings.intern(UNKNOWN), 0);
+                return;
+            }
+            // A chain that CPython does not build.
+            Err(_) => {
+                let id = strings.intern(UNKNOWN);
+                sample.push_frame(id, id, 0);
+                return;
+            }
+        };
+        // Exactly the room of the frames: tracked samples stay small, and a
+        // pooled sample reallocates only for a deeper stack than its earlier
+        // ones. (Rust allocates with libc `malloc`, so this does not re-enter
+        // the hooks.)
+        sample
+            .frames
+            .reserve_exact(stack.frames.len() + usize::from(stack.truncated));
+        for frame in stack.frames {
+            let name = unsafe { self.resolver.function_name(frame) };
+            let name = strings.intern(name.unwrap_or(UNKNOWN));
+            let file = unsafe { self.resolver.file_name(frame) };
+            let file = strings.intern(file.unwrap_or(UNKNOWN));
+            let line = unsafe { line(frame) };
+            sample.push_frame(name, file, line);
+        }
+        // The walk interns the marker, so that exports intern nothing: the
+        // heap export can then hold the profile builder's lock for all its
+        // samples, which the lock order (string table first) would not allow
+        // if it interned.
+        if stack.truncated {
+            let id = strings.intern("<truncated>");
+            sample.push_frame(id, id, 0);
+        }
+    }
+}
+
+/// A frame's line is that of its current instruction.
+const LINES: Lines = Lines::LastInstruction;
+
+/// The name of what the walk cannot resolve.
+const UNKNOWN: &str = "<unknown>";
+
+/// The line of `frame` as the memory profile records it: 0 for an instruction
+/// without one.
 ///
 /// # Safety
 ///
-/// The calling thread holds the GIL, and `tstate` is its attached thread
-/// state.
-unsafe fn push_stacktrace_to_sample_no_refcount(
-    sample: &mut Sample,
-    max_nframe: u16,
-    tstate: *mut PyThreadState,
-) {
-    // SAFETY (here and in the loop): the GIL is held and tstate is this
-    // thread's, so every frame reached from it is on the current thread's
-    // frame chain and keeps its code object alive; see the frame module docs.
-    let current_frame = unsafe { frame::get_frame_from_tstate(tstate) };
-    // One string-table lock for the whole walk. Nothing in the walk takes
-    // another lock or calls into CPython.
-    let mut strings = Interner::lock();
-    if current_frame.is_null() {
-        sample.push_frame(&mut strings, "<no Python frames>", "<unknown>", 0);
-        return;
-    }
-
-    let mut pushed_frames: u16 = 0;
-    let mut walked_frames: usize = 0;
-    let mut current = current_frame;
-    while !current.is_null() {
-        walked_frames += 1;
-        if walked_frames > TRACEBACK_MAX_WALKED_NFRAME {
-            sample.incr_dropped_frames();
-            break;
-        }
-
-        if pushed_frames >= max_nframe {
-            sample.incr_dropped_frames();
-            break;
-        }
-
-        // SAFETY: see above.
-        unsafe {
-            let code = frame::get_code_if_not_skip(current);
-            if !code.is_null() {
-                let name = frame::unicode_to_str_no_alloc(frame::get_code_name(code));
-                let filename = frame::unicode_to_str_no_alloc(frame::get_code_filename(code));
-                let line = frame::memalloc_get_lineno(current, code);
-
-                sample.push_frame(&mut strings, name, filename, line);
-                pushed_frames += 1;
-            }
-            current = frame::get_previous_frame(current);
-        }
-    }
-    sample.push_truncation_marker(&mut strings);
+/// As for [`resolve::line`] with [`Direct`].
+#[inline(always)]
+pub(super) unsafe fn line(frame: &Frame) -> i32 {
+    unsafe { resolve::line::<PYO3Types, Direct>(frame, LINES) }.map_or(0, |line| line.max(0))
 }

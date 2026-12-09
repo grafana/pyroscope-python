@@ -459,7 +459,7 @@ mod tests {
     fn matches_running_cpython_co_positions_for_every_code_unit() {
         super::super::tests::recovery();
         let version = pyroscope_python_unwind::PY_VERSION;
-        let script = include_str!("../../../../scripts/tests/memalloc_linetable.py");
+        let script = include_str!("../../../../scripts/tests/co_positions.py");
         for (no_columns, stdout) in oracle(script) {
             let (mut codes, mut units, mut unmapped) = (0, 0, 0);
             for fixture in stdout.lines() {

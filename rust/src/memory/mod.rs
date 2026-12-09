@@ -6,7 +6,6 @@
 mod alloc;
 #[cfg(all(test, not(miri)))]
 mod cpython_tests;
-mod frame;
 #[cfg_attr(
     Py_3_12,
     allow(
@@ -17,7 +16,6 @@ mod frame;
 mod gc_guard;
 mod gil_cell;
 mod heap;
-mod linetable;
 mod random;
 mod reentrant;
 #[cfg(test)]

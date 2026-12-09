@@ -1,6 +1,6 @@
 """Emit CPython's line for every code unit of many code objects.
 
-Oracle for the memory profiler's line table parser (rust/src/memory/linetable.rs).
+Oracle for the line table decoder of rust/crates/python-resolve/src/lines.rs.
 One line per code object: version|co_firstlineno|co_linetable hex|lines, where
 lines has one entry per code unit (co_positions(), cross-checked against
 co_lines()), empty for code units without location info.
@@ -114,7 +114,7 @@ def sources():
 
 
 warnings.simplefilter("ignore")
-emit(compile(SYNTHETIC, "memalloc_linetable_é.py", "exec"))
+emit(compile(SYNTHETIC, "co_positions_é.py", "exec"))
 for path in sources():
     with open(path, encoding="utf-8") as f:
         emit(compile(f.read(), path, "exec"))

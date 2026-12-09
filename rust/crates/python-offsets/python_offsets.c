@@ -57,9 +57,6 @@ static uint64_t state_word(const PyASCIIObject *object) {
 static void write_layouts(void) {
     fprintf(out, "pub const PY_VERSION: (u8, u8) = (%d, %d);\n", PY_MAJOR_VERSION, PY_MINOR_VERSION);
     print_usize("OB_TYPE", offsetof(PyObject, ob_type));
-    // PyUnicode_Check reads the type's flags (PyType_FastSubclass).
-    print_usize("TP_FLAGS", offsetof(PyTypeObject, tp_flags));
-    print_u64("TPFLAGS_UNICODE_SUBCLASS", Py_TPFLAGS_UNICODE_SUBCLASS);
 #if PY_VERSION_HEX < 0x030d0000
     print_usize("THREAD_FRAME", offsetof(PyThreadState, cframe));
     print_usize("CFRAME_FRAME", offsetof(_PyCFrame, current_frame));
@@ -88,7 +85,6 @@ static void write_layouts(void) {
     print_usize("INSTR", offsetof(_PyInterpreterFrame, instr_ptr));
 #endif
     print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
-    fprintf(out, "pub const FRAME_OWNED_BY_THREAD: u8 = %d;\n", FRAME_OWNED_BY_THREAD);
     fprintf(out, "pub const FRAME_OWNED_BY_GENERATOR: u8 = %d;\n", FRAME_OWNED_BY_GENERATOR);
     // 3.11 has no frames owned by the C stack: its entry frames are Python frames.
 #if PY_VERSION_HEX >= 0x030c0000
@@ -100,7 +96,6 @@ static void write_layouts(void) {
 #endif
 #endif
     print_usize("CO_FILENAME", offsetof(PyCodeObject, co_filename));
-    print_usize("CO_NAME", offsetof(PyCodeObject, co_name));
     print_usize("CO_QUALNAME", offsetof(PyCodeObject, co_qualname));
     print_usize("CO_FIRSTLINENO", offsetof(PyCodeObject, co_firstlineno));
     print_usize("CO_LINETABLE", offsetof(PyCodeObject, co_linetable));
@@ -112,7 +107,6 @@ static void write_layouts(void) {
 #endif
     print_usize("UNICODE_LENGTH", offsetof(PyASCIIObject, length));
     print_usize("UNICODE_STATE", offsetof(PyASCIIObject, state));
-    print_usize("UNICODE_STATE_SIZE", sizeof(((PyASCIIObject *)0)->state));
     print_usize("ASCII_SIZE", sizeof(PyASCIIObject));
     print_usize("COMPACT_SIZE", sizeof(PyCompactUnicodeObject));
     print_usize("BYTES_SIZE", offsetof(PyBytesObject, ob_base.ob_size));

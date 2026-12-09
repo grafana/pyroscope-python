@@ -421,7 +421,42 @@ mod tests {
         unsafe { kindasafe_init::init() }.unwrap();
     }
 
-    use super::chain::set;
+    use super::chain::{Chain, Kind, set};
+
+    /// The memory profiler's walks count nothing in the signal sampler's metrics.
+    #[test]
+    fn thread_state_walks_count_no_metrics() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        let counts = || {
+            [
+                &METRICS.contentions,
+                &METRICS.buffer_dropped,
+                &METRICS.truncated,
+                &METRICS.no_thread_state,
+                &METRICS.empty_stack,
+                &METRICS.invalid_code_type,
+                &METRICS.invalid_frame_owner,
+                &METRICS.read_errors,
+                &METRICS.resolve_error,
+            ]
+            .map(|counter| counter.load(Ordering::Relaxed))
+        };
+        let before = counts();
+        let mut output = [Frame::default(); 1];
+        let mut chain = Chain::new(&[Kind::Code; 2]);
+        // SAFETY (every walk): no thread state, or the chain's live memory.
+        let truncated = unsafe { unwind_thread_state::<Direct, 8>(chain.tstate(), &mut output) };
+        assert!(truncated.is_ok_and(|stack| stack.truncated));
+        let none = unsafe { unwind_thread_state::<Direct, 8>(0, &mut output) };
+        assert_eq!(none, Err(Error::NoThreadState));
+        set(chain.frame_mut(0), layout::EXECUTABLE, 0);
+        let invalid = unsafe { unwind_thread_state::<Direct, 8>(chain.tstate(), &mut output) };
+        assert_eq!(invalid, Err(Error::InvalidCodeType));
+        chain.clear_current();
+        let empty = unsafe { unwind_thread_state::<Direct, 8>(chain.tstate(), &mut output) };
+        assert_eq!(empty, Err(Error::EmptyStack));
+        assert_eq!(counts(), before);
+    }
 
     #[test]
     fn drop_counts_are_consumed_once_per_profile() {
@@ -857,7 +892,6 @@ mod chain {
     pub(super) struct Chain {
         tstate: Vec<usize>,
         _cframe: Vec<usize>,
-        #[cfg_attr(Py_3_12, allow(dead_code))]
         frames: Vec<Vec<usize>>,
         instrs: Vec<usize>,
         code: Vec<usize>,
@@ -936,7 +970,6 @@ mod chain {
             set(&mut self.tstate, layout::THREAD_FRAME, 0);
         }
 
-        #[cfg(not(Py_3_12))]
         pub(super) fn frame_mut(&mut self, index: usize) -> &mut [usize] {
             &mut self.frames[index]
         }
@@ -1040,9 +1073,69 @@ mod chain {
         );
     }
 
+    /// The owners whose frames the walker skips, the tag bits it masks off, and frames without
+    /// code.
+    fn reads_owners_and_executables<M: Memory>() {
+        let mut output = [Frame::default(); 2];
+        #[cfg(Py_3_12)]
+        {
+            #[cfg(not(Py_3_14))]
+            let skipped = [layout::FRAME_OWNED_BY_CSTACK];
+            #[cfg(all(Py_3_14, not(Py_3_15)))]
+            let skipped = [
+                layout::FRAME_OWNED_BY_CSTACK,
+                layout::FRAME_OWNED_BY_INTERPRETER,
+            ];
+            #[cfg(Py_3_15)]
+            let skipped = [layout::FRAME_OWNED_BY_INTERPRETER];
+            // Thread, generator and frame object come first.
+            assert!(skipped.iter().all(|&owner| owner > 2));
+            for owner in 0..=MAX_OWNER {
+                let mut chain = Chain::new(&[Kind::Code]);
+                set_byte(chain.frame_mut(0), layout::OWNER, owner);
+                let expected = if skipped.contains(&owner) {
+                    Err(Error::EmptyStack)
+                } else {
+                    Ok((chain.frames([0]), false))
+                };
+                assert_eq!(walk::<M, 2>(&chain, &mut output), expected, "owner {owner}");
+            }
+        }
+        let mut chain = Chain::new(&[Kind::Code]);
+        let code = chain.code.as_ptr() as usize;
+        #[cfg(Py_3_14)]
+        for tag in 1..=layout::EXECUTABLE_TAG_BITS {
+            set(chain.frame_mut(0), layout::EXECUTABLE, code | tag);
+            assert_eq!(
+                walk::<M, 2>(&chain, &mut output),
+                Ok((chain.frames([0]), false)),
+                "tag {tag}"
+            );
+        }
+        // A null executable, and one that is not a code object (here, the frame itself).
+        let not_code = chain.frames[0].as_ptr() as usize;
+        for executable in [0, not_code] {
+            set(chain.frame_mut(0), layout::EXECUTABLE, executable);
+            assert_eq!(
+                walk::<M, 2>(&chain, &mut output),
+                Err(Error::InvalidCodeType)
+            );
+        }
+        set(chain.frame_mut(0), layout::EXECUTABLE, code);
+        assert_eq!(
+            walk::<M, 2>(&chain, &mut output),
+            Ok((chain.frames([0]), false))
+        );
+    }
+
     #[test]
     fn direct_walks_partial_stacks() {
         walks_partial_stacks::<Direct>();
+    }
+
+    #[test]
+    fn direct_reads_owners_and_executables() {
+        reads_owners_and_executables::<Direct>();
     }
 
     #[test]
@@ -1057,6 +1150,7 @@ mod chain {
         unsafe { kindasafe_init::init() }.unwrap();
         walks_partial_stacks::<Kindasafe>();
         skipped_frames_count_toward_the_visit_limit::<Kindasafe>();
+        reads_owners_and_executables::<Kindasafe>();
     }
 
     /// The signal handler keeps 3.11's incomplete frames, and fails a stack it truncates.

@@ -2,18 +2,17 @@
 //! stacks and values, root to leaf, for the stack shapes of
 //! `scripts/tests/memalloc_stacks.py`.
 
-use super::frame::{
-    InterpreterFrame, get_code_if_not_skip, memalloc_get_lineno, unicode_to_str_no_alloc,
-};
 use super::heap;
-use super::traceback::{TRACEBACK_MAX_NFRAME, Traceback};
+use super::traceback::{self, TRACEBACK_MAX_NFRAME, Traceback};
 use crate::encode::pprof::TimeRange;
 use crate::encode::pprof::proto::Profile;
 use prost::Message;
 use pyo3::ffi::PyMemAllocatorDomain;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyModule, PyString};
+use pyo3::types::{PyDict, PyModule, PyString};
 use pyroscope_python_offsets as layout;
+use pyroscope_python_resolve::Direct;
+use pyroscope_python_unwind::{self as unwind, Frame as WalkedFrame};
 use std::ffi::{CStr, CString, c_void};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -208,17 +207,12 @@ fn call<'py>(
         .unwrap()
 }
 
-/// What the walk reports for a filename: only compact ASCII text is read.
-fn reported(text: &str) -> String {
-    if text.is_ascii() {
-        text.to_owned()
-    } else {
-        "<non-ascii>".to_owned()
-    }
-}
-
 pub(super) fn truncated() -> Frame {
     ("<truncated>".into(), "<truncated>".into(), 0)
+}
+
+fn no_python_frames() -> Vec<Frame> {
+    vec![("<no Python frames>".into(), "<unknown>".into(), 0)]
 }
 
 #[test]
@@ -233,8 +227,8 @@ fn walks_real_cpython_stack_shapes() {
             let module = module(py, filename, &format!("memalloc_stacks_{index}"));
             let frame = |name: &str, marker: &str| -> Frame {
                 (
-                    reported(name),
-                    reported(filename),
+                    name.into(),
+                    filename.into(),
                     source_line(&format!("call: {marker}")),
                 )
             };
@@ -279,7 +273,6 @@ fn walks_real_cpython_stack_shapes() {
                     ],
                 ),
                 (
-                    // Non-ASCII qualnames are reported as <non-ascii>.
                     "non_ascii",
                     vec![
                         frame("non_ascii", "non_ascii"),
@@ -310,7 +303,7 @@ fn walks_real_cpython_stack_shapes() {
                 let mut expected = vec![frame("c_reentry", "c_reentry"); depth];
                 expected.push((
                     "c_reentry".into(),
-                    reported(filename),
+                    filename.into(),
                     source_line("leaf: c_reentry"),
                 ));
                 assert_eq!(
@@ -360,14 +353,11 @@ fn truncates_deep_stacks_on_the_root_side() {
             MAX_NFRAME.store(max_nframe, Ordering::Relaxed);
             let max_nframe = usize::from(max_nframe);
             // The innermost max_nframe frames stay, the root side is cut, and
-            // the marker goes after the outermost kept frame.
-            let marker = depth + 1 > max_nframe
-                // The walk stops at the first frame past the cap, whether or not
-                // it would be skipped. From 3.12, the chain of a call from C
-                // (here, the test) ends in an interpreter entry frame (followed
-                // by the thread's base frame from 3.15), so a stack that fills
-                // the cap exactly is marked too; 3.11 has no such frame.
-                || (depth + 1 == max_nframe && cfg!(Py_3_12));
+            // the marker goes after the outermost kept frame. A stack that
+            // fills the cap exactly is not cut: from 3.12 its chain ends in
+            // frames the walk skips (an interpreter entry frame, and the
+            // thread's base frame from 3.15).
+            let marker = depth + 1 > max_nframe;
             assert_eq!(
                 call(&module, "recursive", (depth,)),
                 vec![(
@@ -438,16 +428,8 @@ fn reports_a_thread_without_python_frames() {
     .unwrap();
     // Before 3.15 the thread state of a thread that runs no Python code has no
     // current frame. From 3.15 its chain is the thread's base frame, which the
-    // walk skips: the sample has no frames, and an empty stack is not exported.
-    let expected = if cfg!(Py_3_15) {
-        vec![]
-    } else {
-        vec![(
-            vec![("<no Python frames>".into(), "<unknown>".into(), 0)],
-            alloc_values(),
-        )]
-    };
-    assert_eq!(samples, expected);
+    // walk skips.
+    assert_eq!(samples, vec![(no_python_frames(), alloc_values())]);
 }
 
 /// Test hook for the heap tracker tests: the allocator hook's call for an
@@ -694,7 +676,6 @@ fn keeps_one_truncation_marker_across_exports() {
         let mut tb = KEPT.lock().unwrap().take().unwrap();
         // The walk appended the marker: it is one of the frames, and no
         // export adds another.
-        assert!(!tb.sample.truncated());
         assert_eq!(tb.sample.frames().len(), 3);
         let stack = vec![
             truncated(),
@@ -714,7 +695,6 @@ fn keeps_one_truncation_marker_across_exports() {
         assert_eq!(tb.sample.values().heap_count, 1);
         tb.sample.clear();
         assert!(tb.sample.frames().is_empty());
-        assert!(!tb.sample.truncated());
     });
     MAX_NFRAME.store(128, Ordering::Relaxed);
 }
@@ -796,59 +776,59 @@ fn keeps_exactly_the_room_of_the_walked_frames() {
     });
 }
 
+/// Names and filenames of every string kind are decoded, those of `str`
+/// subclasses (which are never compact) included.
 #[test]
-fn reads_only_compact_ascii_strings() {
+fn resolves_names_of_every_string_kind() {
     let _guard = lock();
     Python::attach(|py| {
-        let subclass = py
-            .eval(c"type('S', (str,), {})('ascii text')", None, None)
+        let module = module(py, "memalloc_stacks.py", "memalloc_stacks_names");
+        py.run(
+            c"def probe():\n    return collect()\nS = type('S', (str,), {})\n",
+            Some(&module.dict()),
+            None,
+        )
+        .unwrap();
+        let code = module
+            .getattr("probe")
+            .unwrap()
+            .getattr("__code__")
             .unwrap();
+        let function_type = py.eval(c"type(lambda: 0)", None, None).unwrap();
+        let subclass = module.getattr("S").unwrap();
         let long = "a".repeat(10_000);
-        let cases: Vec<(Bound<'_, PyAny>, &str)> = vec![
-            (PyString::new(py, "ascii text").into_any(), "ascii text"),
-            (PyString::new(py, "").into_any(), ""),
-            (PyString::new(py, &long).into_any(), &long),
-            (PyString::new(py, "café").into_any(), "<non-ascii>"),
-            (PyString::new(py, "中文").into_any(), "<non-ascii>"),
-            (PyString::new(py, "🐍").into_any(), "<non-ascii>"),
-            // Instances of str subclasses are never compact.
-            (subclass, "<non-ascii>"),
-            (PyBytes::new(py, b"ascii").into_any(), "<unknown>"),
-            (5i64.into_pyobject(py).unwrap().into_any(), "<unknown>"),
-        ];
-        for (object, expected) in &cases {
-            // SAFETY: the GIL is held, and the object outlives the read.
-            let text = unsafe { unicode_to_str_no_alloc(object.as_ptr()) };
-            assert_eq!(text, *expected, "{object:?}");
+        for text in ["ascii text", "", &long, "café", "中文", "🐍", "é中🐍"] {
+            for name in [
+                PyString::new(py, text).into_any(),
+                subclass.call1((text,)).unwrap(),
+            ] {
+                let names = PyDict::new(py);
+                names.set_item("co_qualname", &name).unwrap();
+                names.set_item("co_filename", &name).unwrap();
+                let code = code.call_method("replace", (), Some(&names)).unwrap();
+                for field in ["co_qualname", "co_filename"] {
+                    assert!(code.getattr(field).unwrap().get_type().is(name.get_type()));
+                }
+                let probe = function_type.call1((code, module.dict())).unwrap();
+                let samples: Vec<Sample> = probe.call0().unwrap().extract().unwrap();
+                assert_eq!(
+                    samples,
+                    vec![(vec![(text.into(), text.into(), 2)], alloc_values())],
+                    "{name:?}"
+                );
+            }
         }
-        // SAFETY: a null object is reported without being read.
-        assert_eq!(
-            unsafe { unicode_to_str_no_alloc(std::ptr::null()) },
-            "<unknown>"
-        );
     });
 }
 
-/// A zeroed stand-in for a `_PyInterpreterFrame`, with room for every field the
-/// walk reads.
+/// Zeroed memory standing in for a CPython struct, with room for every field
+/// the walk reads.
 #[repr(C, align(16))]
-struct FakeFrame([u8; 256]);
+struct Fake([u8; 256]);
 
-impl FakeFrame {
-    fn new(code: usize) -> Self {
-        assert!(
-            [
-                layout::EXECUTABLE,
-                layout::PREVIOUS,
-                layout::INSTR,
-                layout::OWNER
-            ]
-            .iter()
-            .all(|offset| offset + 8 <= 256)
-        );
-        let mut frame = Self([0; 256]);
-        frame.set_executable(code);
-        frame
+impl Fake {
+    fn new() -> Box<Self> {
+        Box::new(Self([0; 256]))
     }
 
     fn set<T>(&mut self, offset: usize, value: T) {
@@ -863,26 +843,93 @@ impl FakeFrame {
         }
     }
 
-    fn set_executable(&mut self, code: usize) {
-        self.set(layout::EXECUTABLE, code);
+    fn address(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
+/// A thread state whose chain is one frame, running `code`.
+struct FakeThread {
+    tstate: Box<Fake>,
+    /// Before 3.13, what the thread state reaches its current frame through.
+    _cframe: Box<Fake>,
+    frame: Box<Fake>,
+}
+
+impl FakeThread {
+    fn new(code: usize) -> Self {
+        let mut frame = Fake::new();
+        frame.set(layout::EXECUTABLE, code);
+        let mut tstate = Fake::new();
+        #[cfg_attr(Py_3_13, allow(unused_mut))]
+        let mut cframe = Fake::new();
+        #[cfg(Py_3_13)]
+        tstate.set(layout::THREAD_FRAME, frame.address());
+        #[cfg(not(Py_3_13))]
+        {
+            cframe.set(layout::CFRAME_FRAME, frame.address());
+            tstate.set(layout::THREAD_FRAME, cframe.address());
+        }
+        Self {
+            tstate,
+            _cframe: cframe,
+            frame,
+        }
     }
 
-    fn set_instr(&mut self, instr: usize) {
-        self.set(layout::INSTR, instr);
+    /// The frame the walk reports, or None if it skips the frame.
+    fn walk(&self) -> Result<Option<WalkedFrame>, unwind::Error> {
+        let mut frames = [WalkedFrame::default(); 1];
+        // SAFETY: the GIL is held, and the fake frame holds the address of a
+        // live code object, or of None, or null.
+        let stack =
+            unsafe { unwind::unwind_thread_state::<Direct, 8>(self.tstate.address(), &mut frames) };
+        match stack {
+            Ok(stack) => {
+                assert!(!stack.truncated && stack.frames.len() == 1);
+                Ok(Some(stack.frames[0]))
+            }
+            Err(unwind::Error::EmptyStack) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    fn set_owner(&mut self, owner: u8) {
-        self.set(layout::OWNER, owner);
-    }
-
-    fn as_frame(&self) -> *const InterpreterFrame {
-        self.0.as_ptr().cast()
+    /// What the memory profile records for an allocation on this thread.
+    fn sample(&self) -> Vec<Sample> {
+        // SAFETY: as for `walk`, which is what the traceback reads.
+        let tb = unsafe {
+            Traceback::new(
+                SIZE,
+                WEIGHTED_SIZE,
+                128,
+                PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+                self.tstate.address() as *mut _,
+            )
+        };
+        tb.sample.export_sample();
+        take_samples()
     }
 }
 
 /// Address of `code`'s first code unit (`_PyCode_CODE`).
 fn code_units(code: &Bound<'_, PyAny>) -> usize {
     code.as_ptr() as usize + layout::CO_CODE_ADAPTIVE
+}
+
+/// CPython's line of every code unit of `code`, None for those without one.
+fn positions(code: &Bound<'_, PyAny>) -> Vec<Option<i32>> {
+    let lines: Vec<Option<i32>> = code
+        .call_method0("co_positions")
+        .unwrap()
+        .try_iter()
+        .unwrap()
+        .map(|position| position.unwrap().get_item(0).unwrap().extract().unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        code.getattr("co_code").unwrap().len().unwrap() / layout::CODEUNIT_SIZE
+    );
+    lines
 }
 
 #[test]
@@ -896,9 +943,6 @@ fn skips_shim_incomplete_and_non_code_frames() {
             .getattr("__code__")
             .unwrap();
         let address = code.as_ptr() as usize;
-        // SAFETY (every walk helper below): the GIL is held, and the fake frame
-        // holds the address of a live code object, or of None, or null.
-        let walked = |frame: &FakeFrame| unsafe { get_code_if_not_skip(frame.as_frame()) } as usize;
         // 3.11's first traceable instruction comes after MAKE_CELL.
         #[cfg(not(Py_3_12))]
         let first_traceable = usize::try_from(unsafe {
@@ -925,45 +969,77 @@ fn skips_shim_incomplete_and_non_code_frames() {
         } else {
             &[0, 1, 2]
         };
-        assert_eq!(layout::FRAME_OWNED_BY_THREAD, 0);
         assert_eq!(layout::FRAME_OWNED_BY_GENERATOR, 1);
         for &owner in owners {
             for (instr, started) in [(complete, true), (incomplete, false)] {
-                let mut frame = FakeFrame::new(address);
-                frame.set_owner(owner);
-                frame.set_instr(instr);
-                // 3.12+: only frames owned by a thread or a generator are
-                // walked. 3.11: every frame but an incomplete one, which a
+                let mut thread = FakeThread::new(address);
+                thread.frame.set(layout::OWNER, owner);
+                thread.frame.set(layout::INSTR, instr);
+                // 3.12+: frames owned by a thread, a generator or a frame
+                // object (which owns only frames off the chain) are walked.
+                // 3.11: every frame but an incomplete one, which a
                 // generator's frame never is.
-                let expected = if cfg!(Py_3_12) {
-                    owner <= 1
+                let walked = if cfg!(Py_3_12) {
+                    owner <= 2
                 } else {
                     started || owner == 1
                 };
                 assert_eq!(
-                    walked(&frame),
-                    if expected { address } else { 0 },
+                    thread.walk(),
+                    Ok(walked.then_some(WalkedFrame {
+                        code: address,
+                        instr
+                    })),
                     "owner {owner}, started {started}"
                 );
             }
         }
 
-        let mut frame = FakeFrame::new(address);
-        frame.set_instr(complete);
-        // From 3.14 f_executable is a tagged _PyStackRef: the low 3 bits are
+        let mut thread = FakeThread::new(address);
+        thread.frame.set(layout::INSTR, complete);
+        // From 3.14 f_executable is a tagged _PyStackRef: the tag bits are
         // masked off.
-        if cfg!(Py_3_14) {
-            for tag in 1..8 {
-                frame.set_executable(address | tag);
-                assert_eq!(walked(&frame), address, "tag {tag}");
-            }
+        #[cfg(Py_3_14)]
+        for tag in 1..=layout::EXECUTABLE_TAG_BITS {
+            thread.frame.set(layout::EXECUTABLE, address | tag);
+            assert_eq!(
+                thread.walk(),
+                Ok(Some(WalkedFrame {
+                    code: address,
+                    instr: complete
+                })),
+                "tag {tag}"
+            );
         }
-        // A null or non-code executable (as in interpreter entry frames from
-        // 3.13) is skipped.
-        frame.set_executable(0);
-        assert_eq!(walked(&frame), 0);
-        frame.set_executable(py.None().as_ptr() as usize);
-        assert_eq!(walked(&frame), 0);
+        thread.frame.set(layout::EXECUTABLE, address);
+        let line = positions(&code)[first_traceable].unwrap_or(0);
+        assert_eq!(
+            thread.sample(),
+            vec![(
+                vec![("closure".into(), "memalloc_stacks.py".into(), line.into())],
+                alloc_values()
+            )]
+        );
+        // A chain without a frame to report, and one with a null or non-code
+        // executable, which CPython does not build: the allocation is kept,
+        // with a placeholder frame.
+        let unknown: Frame = ("<unknown>".into(), "<unknown>".into(), 0);
+        for executable in [0, py.None().as_ptr() as usize] {
+            thread.frame.set(layout::EXECUTABLE, executable);
+            assert_eq!(thread.walk(), Err(unwind::Error::InvalidCodeType));
+            assert_eq!(
+                thread.sample(),
+                vec![(vec![unknown.clone()], alloc_values())]
+            );
+        }
+        thread.frame.set(layout::EXECUTABLE, address);
+        if cfg!(Py_3_12) {
+            thread.frame.set(layout::OWNER, 3u8);
+        } else {
+            thread.frame.set(layout::INSTR, incomplete);
+        }
+        assert_eq!(thread.walk(), Ok(None));
+        assert_eq!(thread.sample(), vec![(no_python_frames(), alloc_values())]);
     });
 }
 
@@ -1016,40 +1092,25 @@ fn resolves_the_line_of_every_code_unit_of_live_code() {
         let codes = code_objects(&module);
         let (mut units, mut unmapped) = (0, 0);
         for code in &codes {
-            let address = code.as_ptr() as usize;
             let first_line: i32 = code.getattr("co_firstlineno").unwrap().extract().unwrap();
-            let lines: Vec<Option<i32>> = code
-                .call_method0("co_positions")
-                .unwrap()
-                .try_iter()
-                .unwrap()
-                .map(|position| position.unwrap().get_item(0).unwrap().extract().unwrap())
-                .collect();
-            assert_eq!(
-                lines.len(),
-                code.getattr("co_code").unwrap().len().unwrap() / 2
-            );
-            let mut frame = FakeFrame::new(address);
-            // SAFETY: the GIL is held, and the fake frame holds a live code object.
-            let line = |frame: &FakeFrame| unsafe {
-                memalloc_get_lineno(frame.as_frame(), address as *const _)
+            let lines = positions(code);
+            // SAFETY: the GIL is held, and the frame runs a live code object.
+            let line = |unit: isize| unsafe {
+                traceback::line(&WalkedFrame {
+                    code: code.as_ptr() as usize,
+                    instr: code_units(code)
+                        .wrapping_add_signed(unit * layout::CODEUNIT_SIZE as isize),
+                })
             };
             // A frame that has not started (3.11, 3.12: prev_instr is one
             // code unit before the code) is on its first line.
-            frame.set_instr(code_units(code) - layout::CODEUNIT_SIZE);
-            assert_eq!(line(&frame), first_line, "{code:?}");
-            // Code units without location info keep the previous line.
-            let mut computed = first_line;
+            assert_eq!(line(-1), first_line, "{code:?}");
+            // Code units without location info have no line: 0.
             for (index, expected) in lines.iter().enumerate() {
-                frame.set_instr(code_units(code) + index * layout::CODEUNIT_SIZE);
-                if let Some(expected) = expected {
-                    computed = *expected;
-                } else {
-                    unmapped += 1;
-                }
+                unmapped += usize::from(expected.is_none());
                 assert_eq!(
-                    line(&frame),
-                    computed.max(0),
+                    line(index as isize),
+                    expected.unwrap_or(0),
                     "{code:?} code unit {index}: {lines:?}"
                 );
                 units += 1;

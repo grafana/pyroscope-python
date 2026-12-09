@@ -1,6 +1,6 @@
-//! Checked CPython layouts for the signal sampler, the memory profiler's traceback walk and its
-//! allocator hooks (from 3.12, which compare `tstate->interp->ceval.gil` with the profiled GIL),
-//! selected by pyo3's Python version cfgs.
+//! Checked CPython layouts for the frame walker and the resolver, which both profilers use, and for
+//! the memory profiler's allocator hooks (from 3.12, which compare `tstate->interp->ceval.gil` with
+//! the profiled GIL), selected by pyo3's Python version cfgs.
 //! `build.rs` compares the selected files with the target interpreter's headers. To regenerate
 //! them, build with `PYROSCOPE_UPDATE_PYTHON_LAYOUTS=1` and `Python3_EXECUTABLE` / `PYO3_PYTHON`
 //! pointing to that interpreter. Supports CPython 3.11 to 3.15.

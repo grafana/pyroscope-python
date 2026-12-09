@@ -921,8 +921,8 @@ def track_site(size):
 
     /// The samples of the call sites: those whose leaf frame is in the test
     /// module. Everything else the test allocates has no Python frames (a
-    /// `<no Python frames>` sample before 3.15, nothing from 3.15), and other
-    /// test threads allocate in other code.
+    /// `<no Python frames>` sample), and other test threads allocate in other
+    /// code.
     fn site_samples() -> Vec<Sample> {
         take_samples()
             .into_iter()
