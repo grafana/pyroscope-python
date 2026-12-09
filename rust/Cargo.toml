@@ -54,6 +54,9 @@ prost = "0.14"
 lazy_static = "1.5.0"
 pyo3.workspace = true
 
+[profile.release]
+lto = "fat"
+
 [profile.bench]
 debug = 1
 

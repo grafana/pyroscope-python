@@ -345,6 +345,8 @@ mod tests {
         thread_local! {
             static PAIR: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
         }
+        // Fat LTO removes a thread-local that is only written; escape its address.
+        std::hint::black_box(PAIR.with(Cell::as_ptr));
         let module = module_of(init_recovery as fn() as usize).unwrap();
         let marker = 0x2391_0000_0000_0239;
         assert_eq!(find_value(module, marker), None);
