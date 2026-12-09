@@ -248,7 +248,7 @@ fn interns_unicode_by_content_and_rereads_reused_string_storage() {
         let expected = (strings.add(text).index, strings.add("🐍").index, 0);
         assert_eq!(frame_ids(resolved), [expected]);
     }
-    assert_eq!(strings.set.len(), 4); // Empty, two distinct names and one filename.
+    assert_eq!(strings.len(), 4); // Empty, two distinct names and one filename.
 }
 
 #[cfg(not(miri))]

@@ -71,7 +71,6 @@ mod implementation {
     use crate::utils::TimeRange;
     use prost::Message;
     use pyo3::prelude::*;
-    use std::ops::{Deref, DerefMut};
 
     static PROFILE_BUILDER: LeakableMutex<PProfBuilder<MemoryProfile>> = LeakableMutex::new();
 
@@ -130,9 +129,8 @@ mod implementation {
             let st = crate::encode::interner::string_table().lock();
             let pb = PROFILE_BUILDER.mutex().lock();
             match (st, pb) {
-                (Ok(mut st), Ok(mut pb)) => {
-                    pb.set_profile_type(st.deref_mut(), heap_sample_size);
-                    pb.take_profile_and_reset(st.deref(), time_range)
+                (Ok(st), Ok(mut pb)) => {
+                    pb.take_compacted_profile_and_reset(&st, heap_sample_size, time_range)
                 }
                 _ => None,
             }

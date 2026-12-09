@@ -428,13 +428,13 @@ pub(crate) mod tests {
         let mut buffer = ProfileBuffer::new();
         let empty_memory = buffer.strings.memory_size_bytes();
         let range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(1)).unwrap();
-        buffer.strings.set.reserve(128);
-        let retained_memory = buffer.strings.set.allocation_size();
+        buffer.strings.reserve(128);
+        let retained_memory = buffer.strings.memory_size_bytes();
         assert!(retained_memory > empty_memory);
         buffer.strings.add(&"orphaned filename".repeat(1000));
         for window in 1..=20 {
             assert!(buffer.take_profile(100, &range).is_none());
-            assert_eq!(buffer.strings.set.len(), 1);
+            assert_eq!(buffer.strings.len(), 1);
             let expected = if window == 20 {
                 empty_memory
             } else {
@@ -457,8 +457,8 @@ pub(crate) mod tests {
         let mut retained_memory = 0;
         for window in 0..40 {
             if window % 20 == 0 {
-                buffer.strings.set.reserve(128);
-                retained_memory = buffer.strings.set.allocation_size();
+                buffer.strings.reserve(128);
+                retained_memory = buffer.strings.memory_size_bytes();
                 assert!(retained_memory > empty_memory);
             }
             let rate = if window % 2 == 0 { 100 } else { 200 };
@@ -540,7 +540,7 @@ pub(crate) mod tests {
                 Some(sample_type),
                 "{profile:#?}"
             );
-            assert_eq!(buffer.strings.set.len(), 1);
+            assert_eq!(buffer.strings.len(), 1);
             let expected_memory = if (window + 1) % 20 == 0 {
                 empty_memory
             } else {
