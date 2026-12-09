@@ -40,7 +40,10 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod memory;
 pub mod thread_state;
+
+pub use memory::{Kindasafe, Memory};
 
 use pyroscope_python_offsets as layout;
 use pyroscope_ringbuffer::{Consumer, RingBuffer};
@@ -208,7 +211,9 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
     let result = if tstate == 0 {
         Err(Error::NoThreadState)
     } else {
-        walk(tstate, frames)
+        // SAFETY: the interrupted thread's chain, under the recovery preconditions documented
+        // at crate level.
+        unsafe { walk::<Kindasafe>(tstate, frames) }
     };
     result.inspect_err(|error| {
         let counter = match error {
@@ -223,17 +228,26 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
     })
 }
 
+/// # Safety
+///
+/// `M`'s preconditions hold for the thread state.
 #[inline(always)]
-fn current_frame(tstate: usize) -> Result<usize, Error> {
-    let frame = read_usize(tstate, layout::THREAD_FRAME)?;
+unsafe fn current_frame<M: Memory>(tstate: usize) -> Result<usize, Error> {
+    // SAFETY: the caller's contract.
+    let frame = unsafe { read_word::<M>(tstate, layout::THREAD_FRAME) }?;
     #[cfg(not(Py_3_13))]
-    let frame = read_usize(frame, layout::CFRAME_FRAME)?;
+    // SAFETY: the caller's contract, for the thread state's cframe.
+    let frame = unsafe { read_word::<M>(frame, layout::CFRAME_FRAME) }?;
     Ok(frame)
 }
 
-fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+/// # Safety
+///
+/// `M`'s preconditions hold for the chain of `tstate` and the code objects it references.
+unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
-    let mut frame = current_frame(tstate)?;
+    // SAFETY (every read below): the caller's contract.
+    let mut frame = unsafe { current_frame::<M>(tstate) }?;
     let mut visited = 0;
     let mut pushed = 0;
     while frame != 0 {
@@ -241,10 +255,10 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
             return Err(Error::Truncated);
         }
         visited += 1;
-        let previous = read_usize(frame, layout::PREVIOUS)?;
+        let previous = unsafe { read_word::<M>(frame, layout::PREVIOUS) }?;
         #[cfg(Py_3_12)]
         {
-            let owner = read_u8(frame, layout::OWNER)?;
+            let owner = unsafe { read_u8::<M>(frame, layout::OWNER) }?;
             if owner > MAX_OWNER {
                 return Err(Error::InvalidFrameOwner);
             }
@@ -253,10 +267,10 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
                 continue;
             }
         }
-        let executable = read_usize(frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
-        let instr = read_usize(frame, layout::INSTR)?;
+        let executable = unsafe { read_word::<M>(frame, layout::EXECUTABLE) }? & EXECUTABLE_MASK;
+        let instr = unsafe { read_word::<M>(frame, layout::INSTR) }?;
 
-        if executable == 0 || read_usize(executable, OB_TYPE)? != code_type {
+        if executable == 0 || unsafe { read_word::<M>(executable, OB_TYPE) }? != code_type {
             return Err(Error::InvalidCodeType);
         }
         *frames.get_mut(pushed).ok_or(Error::Truncated)? = Frame {
@@ -274,27 +288,38 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
     Ok(&frames[..pushed])
 }
 
+/// # Safety
+///
+/// `M`'s preconditions hold for the byte at `base + offset`.
 #[cfg(Py_3_12)]
 #[inline(always)]
-fn read_u8(base: usize, offset: usize) -> Result<u8, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: current-thread frame fields are read under the ownership and recovery
-    // preconditions documented at crate level, without forming a source reference.
-    unsafe { kindasafe::u8(addr as u64) }.map_err(|_| Error::Read)
+unsafe fn read_u8<M: Memory>(base: usize, offset: usize) -> Result<u8, Error> {
+    // SAFETY: the caller's contract.
+    unsafe { M::u8(base.wrapping_add(offset)) }.map_err(|_| Error::Read)
 }
 
+/// # Safety
+///
+/// `M`'s preconditions hold for the word at `base + offset`.
 #[inline(always)]
-fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: these are pointer-sized fields of the interrupted thread's retained frame
-    // chain/code objects, under the runtime ownership assumptions documented at crate level,
-    // or words of its TCB, DTV and TLS blocks, which belong to the interrupted thread.
-    // No Rust reference to source memory is created. Recovery initialization, preserved
-    // handlers, and unblocked recovery signals are caller preconditions documented at
-    // crate level.
-    unsafe { kindasafe::u64(addr as u64) }
+unsafe fn read_word<M: Memory>(base: usize, offset: usize) -> Result<usize, Error> {
+    // SAFETY: the caller's contract.
+    unsafe { M::u64(base.wrapping_add(offset)) }
         .map(|word| word as usize)
         .map_err(|_| Error::Read)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline(always)]
+fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
+    // SAFETY: words of the interrupted thread's TCB, DTV and TLS blocks, and of its thread
+    // state. Recovery initialization, preserved handlers, and unblocked recovery signals are
+    // caller preconditions documented at crate level.
+    unsafe { read_word::<Kindasafe>(base, offset) }
 }
 
 #[cfg(all(test, not(miri)))]
@@ -429,17 +454,26 @@ mod tests {
     #[test]
     fn address_overflows_are_recovered_as_read_errors() {
         init();
-        for offset in [0, 1] {
-            assert_eq!(read_usize(usize::MAX, offset), Err(Error::Read));
+        // SAFETY: recovery is initialized; the values are live locals.
+        unsafe {
+            for offset in [0, 1] {
+                assert_eq!(read_word::<Kindasafe>(usize::MAX, offset), Err(Error::Read));
+                #[cfg(Py_3_12)]
+                assert_eq!(read_u8::<Kindasafe>(usize::MAX, offset), Err(Error::Read));
+            }
+            let value = 0x8123_4567_89ab_cdefusize;
+            assert_eq!(
+                read_word::<Kindasafe>(&raw const value as usize, 0),
+                Ok(value)
+            );
             #[cfg(Py_3_12)]
-            assert_eq!(read_u8(usize::MAX, offset), Err(Error::Read));
-        }
-        let value = 0x8123_4567_89ab_cdefusize;
-        assert_eq!(read_usize(&raw const value as usize, 0), Ok(value));
-        #[cfg(Py_3_12)]
-        {
-            let value = 0xffu8;
-            assert_eq!(read_u8(&raw const value as usize, 0), Ok(value));
+            {
+                let value = 0xffu8;
+                assert_eq!(
+                    read_u8::<Kindasafe>(&raw const value as usize, 0),
+                    Ok(value)
+                );
+            }
         }
     }
 

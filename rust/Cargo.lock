@@ -1614,7 +1614,6 @@ dependencies = [
 name = "pyroscope-python-resolve"
 version = "0.1.0"
 dependencies = [
- "kindasafe",
  "kindasafe_init",
  "libc",
  "pyo3-build-config",

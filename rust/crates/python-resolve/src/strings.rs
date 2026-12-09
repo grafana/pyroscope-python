@@ -1,24 +1,28 @@
 //! Reads CPython Unicode objects and decodes their canonical character storage.
 
-use super::{Error, Types, check_type, copy_bytes, layout, read_u64, word};
+use super::{Error, Memory, Types, check_type, copy_bytes, layout, read_u64, word};
 
 // CPython counts code points; UCS4 storage and UTF-8 need at most four bytes each.
 pub(super) const MAX_STRING_CHARS: usize = 4096;
 pub(super) const MAX_STRING_BYTES: usize = 4 * MAX_STRING_CHARS;
 
-pub(super) fn read<T: Types>(
+/// # Safety
+///
+/// `M`'s preconditions hold for the object at `address` and its character storage.
+pub(super) unsafe fn read<T: Types, M: Memory>(
     address: usize,
     buffer: &mut [u8],
     text: &mut String,
 ) -> Result<(), Error> {
     // Include/cpython/unicodeobject.h: PyUnicode_DATA / PyUnicode_KIND, PEP 393.
     // https://github.com/python/cpython/blob/v3.14.0/Include/cpython/unicodeobject.h
-    check_type(address, T::string())?;
-    let len = word(address, layout::UNICODE_LENGTH)?;
+    // SAFETY (every read below): the caller's contract.
+    unsafe { check_type::<M>(address, T::string()) }?;
+    let len = unsafe { word::<M>(address, layout::UNICODE_LENGTH) }?;
     if len > MAX_STRING_CHARS {
         return Err(Error::Length);
     }
-    let state = read_u64(address.wrapping_add(layout::UNICODE_STATE))?;
+    let state = unsafe { read_u64::<M>(address.wrapping_add(layout::UNICODE_STATE)) }?;
     let kind = ((state & layout::STATE_KIND_MASK) >> layout::STATE_KIND_SHIFT) as usize;
     let ascii = state & layout::STATE_ASCII != 0;
     if !matches!(kind, 1 | 2 | 4) || (ascii && kind != 1) {
@@ -32,10 +36,10 @@ pub(super) fn read<T: Types>(
         })
     } else {
         // PyUnicodeObject starts with PyCompactUnicodeObject, then the data pointer union.
-        word(address, layout::COMPACT_SIZE)?
+        unsafe { word::<M>(address, layout::COMPACT_SIZE) }?
     };
     let size = len.checked_mul(kind).ok_or(Error::Length)?;
-    let bytes = copy_bytes(data, size, buffer)?;
+    let bytes = unsafe { copy_bytes::<M>(data, size, buffer) }?;
     decode_unicode(bytes, kind, ascii, text)
 }
 
@@ -75,6 +79,8 @@ mod tests {
     #[cfg(not(miri))]
     use super::super::tests::{TestTypes, put_word, recovery, string_object};
     use super::*;
+    #[cfg(not(miri))]
+    use crate::Kindasafe;
 
     fn decode_unicode(bytes: &[u8], kind: usize, ascii: bool) -> Result<String, Error> {
         let mut text = String::new();
@@ -85,7 +91,8 @@ mod tests {
     #[cfg(not(miri))]
     fn read<T: Types>(address: usize) -> Result<String, Error> {
         let mut text = String::new();
-        super::read::<T>(address, &mut vec![0; MAX_STRING_BYTES], &mut text)?;
+        // SAFETY: recovery is initialized; the tests' objects are live.
+        unsafe { super::read::<T, Kindasafe>(address, &mut vec![0; MAX_STRING_BYTES], &mut text) }?;
         Ok(text)
     }
 
@@ -191,7 +198,10 @@ mod tests {
             );
             // The noncompact representation has an external canonical data buffer.
             object.resize(layout::COMPACT_SIZE + 8, 0);
-            let state = word(object.as_ptr() as usize, layout::UNICODE_STATE).unwrap();
+            // SAFETY: a live local object.
+            let state =
+                unsafe { word::<Kindasafe>(object.as_ptr() as usize, layout::UNICODE_STATE) }
+                    .unwrap();
             put_word(
                 &mut object,
                 layout::UNICODE_STATE,
