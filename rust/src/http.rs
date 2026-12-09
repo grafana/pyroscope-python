@@ -11,15 +11,17 @@
 //!   text and ureq then connects to the scheme's default port.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::percent_decode_str;
 use ureq::http::header::{self, HeaderMap, HeaderName};
+use ureq::http::uri::Scheme;
 use ureq::http::{Method, Request, Response, StatusCode, Uri};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::{Agent, Body, Proxy};
+use ureq::{Agent, Body, Proxy, Timeout};
 
 use crate::error::{PyroscopeError, Result};
 
@@ -34,15 +36,32 @@ static CROSS_ORIGIN_REMOVED: [HeaderName; 5] = [
     header::WWW_AUTHENTICATE,
 ];
 
-/// One agent per proxy, each with the proxy and the upload timeout in its own
-/// config: ureq caches an agent's TLS connector only for requests that use the
-/// agent's config, so a request-level config would rebuild it, and reload the
-/// CA certificates, for every new connection.
+/// One route per proxy, each with an agent that has the proxy and the upload
+/// timeout in its own config. ureq builds and caches an agent's TLS connector
+/// only for requests that use the agent's config. A request with a
+/// request-level config reuses that connector, but builds its own, and reloads
+/// the CA certificates, while the agent has none.
 pub struct Client {
     no_proxy: String,
-    direct: Agent,
-    http_proxy: Option<Agent>,
-    https_proxy: Option<Agent>,
+    direct: Route,
+    http_proxy: Option<Route>,
+    https_proxy: Option<Route>,
+}
+
+struct Route {
+    agent: Agent,
+    /// Set once a request with the agent's config has reached an `https` URL,
+    /// which leaves the agent with a cached TLS connector.
+    tls_cached: AtomicBool,
+}
+
+impl Route {
+    fn new(proxy: Option<Proxy>) -> Self {
+        Self {
+            agent: agent(proxy),
+            tls_cached: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Client {
@@ -55,26 +74,27 @@ impl Client {
     fn with_proxies(proxies: Proxies) -> Self {
         Self {
             no_proxy: proxies.no_proxy,
-            direct: agent(None),
-            http_proxy: proxies.http.map(|p| agent(Some(p))),
-            https_proxy: proxies.https.map(|p| agent(Some(p))),
+            direct: Route::new(None),
+            http_proxy: proxies.http.map(|p| Route::new(Some(p))),
+            https_proxy: proxies.https.map(|p| Route::new(Some(p))),
         }
     }
 
-    fn agent_for(&self, uri: &Uri) -> &Agent {
+    fn route_for(&self, uri: &Uri) -> &Route {
         let proxied = match uri.scheme_str() {
             Some("http") => self.http_proxy.as_ref(),
             Some("https") => self.https_proxy.as_ref(),
             _ => None,
         };
         match (proxied, uri.host()) {
-            (Some(agent), Some(host)) if !no_proxy_matches(&self.no_proxy, host) => agent,
+            (Some(route), Some(host)) if !no_proxy_matches(&self.no_proxy, host) => route,
             _ => &self.direct,
         }
     }
 
     /// POSTs `body` to `url` with `headers`, within 10 seconds including
-    /// redirects.
+    /// redirects. The exception is the first redirect to `https` on each
+    /// route, which has the full 10 seconds to cache the TLS connector.
     pub fn post(
         &self,
         mut url: Uri,
@@ -83,20 +103,32 @@ impl Client {
     ) -> Result<Response<Body>> {
         let deadline = Instant::now() + TIMEOUT;
         for hop in 0..=MAX_REDIRECTS {
-            let agent = self.agent_for(&url);
+            let route = self.route_for(&url);
+            let https = url.scheme() == Some(&Scheme::HTTPS);
             let mut request = Request::new(body);
             *request.method_mut() = Method::POST;
             *request.uri_mut() = url.clone();
             *request.headers_mut() = headers.clone();
             if hop > 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ureq::Error::Timeout(Timeout::Global).into());
+                }
                 // Only redirects need a request-level config, for the time left.
-                // It reuses the agent's TLS connector but never caches one.
-                request = agent
-                    .configure_request(request)
-                    .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
-                    .build();
+                // To `https`, they first use the agent's config until it has
+                // cached the TLS connector.
+                if !https || route.tls_cached.load(Ordering::Relaxed) {
+                    request = route
+                        .agent
+                        .configure_request(request)
+                        .timeout_global(Some(left))
+                        .build();
+                }
             }
-            let response = agent.run(request)?;
+            let response = route.agent.run(request)?;
+            if https {
+                route.tls_cached.store(true, Ordering::Relaxed);
+            }
             if !matches!(
                 response.status(),
                 StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
@@ -444,8 +476,9 @@ mod tests {
     }
 
     fn proxy_for(client: &Client, url: &str) -> Option<String> {
-        let agent = client.agent_for(&url.parse().unwrap());
-        agent
+        let route = client.route_for(&url.parse().unwrap());
+        route
+            .agent
             .config()
             .proxy()
             .map(|p| format!("{}:{}", p.host(), p.port()))
