@@ -3,11 +3,12 @@
 
 use std::ffi::CString;
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput};
 
 use pyo3::prelude::*;
-use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
+use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES, SampleMetadata};
 
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
@@ -80,7 +81,61 @@ impl Benchmarks {
                 );
             });
         });
+        // The signal handler itself: the thread state lookup, the walk and the publication.
+        // Only the handler is timed. The records are drained between batches, and a batch of
+        // stacks of up to MAX_FRAMES fits the ring buffer.
+        const BATCH: u64 = 64;
+        let mut consumer = unwind::consumer().expect("another consumer is active");
+        unwind::METRICS.take_drop_counts();
+        group.bench_function("handler", |b| {
+            b.iter_custom(|iters| {
+                let mut elapsed = Duration::ZERO;
+                let mut left = iters;
+                while left > 0 {
+                    let batch = left.min(BATCH);
+                    let start = Instant::now();
+                    for _ in 0..batch {
+                        unwind::handler(black_box(SampleMetadata { count: 1 }));
+                    }
+                    elapsed += start.elapsed();
+                    left -= batch;
+                    while consumer.pop_slice(&mut buffer).is_ok() {}
+                }
+                elapsed
+            });
+        });
         group.finish();
+        let drops = unwind::METRICS.take_drop_counts();
+        assert!(
+            drops.iter().all(|(_, count)| *count == 0),
+            "the handler dropped stacks: {drops:?}"
+        );
+
+        // A signal that lands on a thread CPython never saw: the handler finds no thread state.
+        let mut group = self.criterion.benchmark_group("native_thread");
+        group.throughput(Throughput::Elements(1)); // One signal per iteration.
+        group.bench_function("handler", |b| {
+            b.iter_custom(|iters| {
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    for _ in 0..iters {
+                        unwind::handler(black_box(SampleMetadata { count: 1 }));
+                    }
+                    start.elapsed()
+                })
+                .join()
+                .unwrap()
+            });
+        });
+        group.finish();
+        let drops = unwind::METRICS.take_drop_counts();
+        assert!(
+            drops
+                .iter()
+                .all(|(reason, count)| *count == 0 || *reason == "no_thread_state"),
+            "expected only missing thread states: {drops:?}"
+        );
+        assert!(consumer.pop_slice(&mut buffer).is_err());
         self.completed = true;
         Ok(())
     }
