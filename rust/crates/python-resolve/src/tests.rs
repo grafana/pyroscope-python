@@ -409,12 +409,20 @@ unsafe fn resolve_frame<M: Memory>(
         Ok((
             resolver.function_name(frame)?.to_owned(),
             resolver.file_name(frame)?.to_owned(),
-            resolver.line(frame)?,
+            line::<TestTypes, M>(frame, Lines::LastInstruction)?,
         ))
     }
 }
 
 fn resolves_single_frames<M: Memory>() {
+    let _guard = crate::METRICS_LOCK.lock().unwrap();
+    let errors = || {
+        (
+            METRICS.resolve_error.load(Ordering::Relaxed),
+            LINE_RESOLUTION_ERRORS.load(Ordering::Relaxed),
+        )
+    };
+    let errors_before = errors();
     let mut code = Code::new();
     let mut resolver = Resolver::<TestTypes, M>::new(Lines::LastInstruction);
     let expected = |line| ("outer.inner".to_owned(), "source_é.py".to_owned(), line);
@@ -433,9 +441,9 @@ fn resolves_single_frames<M: Memory>() {
         unsafe { resolve_frame(&mut resolver, &before) }.unwrap(),
         expected(20)
     );
-    for (mode, line) in [(Lines::First, 20), (Lines::NoLine, 0)] {
-        let resolver = Resolver::<TestTypes, M>::new(mode);
-        assert_eq!(unsafe { resolver.line(&code.frame(0)) }.unwrap(), line);
+    for (mode, expected) in [(Lines::First, 20), (Lines::NoLine, 0)] {
+        let line = unsafe { line::<TestTypes, M>(&code.frame(0), mode) };
+        assert_eq!(line.unwrap(), expected);
     }
 
     // Another type where a code object should be: only a checked reader looks.
@@ -457,6 +465,13 @@ fn resolves_single_frames<M: Memory>() {
         unsafe { resolver.function_name(&Frame { code: 0, instr: 0 }) },
         Err(Error::ObjectType(0))
     ));
+    // A short entry without its column byte.
+    put_word(&mut code._table, layout::BYTES_SIZE, 1);
+    code._table[layout::BYTES_DATA] = 0x80;
+    let line = unsafe { line::<TestTypes, M>(&frame, Lines::LastInstruction) };
+    assert!(matches!(line, Err(Error::LineTable)), "{line:?}");
+    // Unlike `resolve_stack`, the per-frame functions count no errors.
+    assert_eq!(errors(), errors_before);
 }
 
 #[test]

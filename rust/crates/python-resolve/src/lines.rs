@@ -1,7 +1,8 @@
 //! Resolves line-number modes using the target CPython's co_linetable decoder.
 //!
-//! Offsets are bytes, ranges are half-open, and -1 means no source line. The decoder
-//! consumes untrusted bytes, checking truncation and arithmetic.
+//! Offsets are bytes, ranges are half-open, and -1 means no source line. With a checked reader
+//! the decoder treats the bytes as untrusted, checking their framing and arithmetic; with plain
+//! loads it only stays within the table.
 
 use super::{Error, Frame, Lines, Memory, Types, check_type, integer, layout, word};
 use std::marker::PhantomData;
@@ -13,10 +14,10 @@ mod v3_11;
 
 use v3_11::line_number as decode;
 
-/// The bytes of a line table, read through `M`.
+/// The bytes of a line table, read through `M`: from `address` to `end`, wrapping.
 struct Table<M: Memory> {
     address: usize,
-    remaining: usize,
+    end: usize,
     _memory: PhantomData<M>,
 }
 
@@ -30,21 +31,57 @@ impl<M: Memory> Table<M> {
         }
         Ok(Self {
             address,
-            remaining: len,
+            end: address.wrapping_add(len),
             _memory: PhantomData,
         })
     }
 
     #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.address == self.end
+    }
+
+    #[inline(always)]
     fn next(&mut self) -> Result<u8, Error> {
-        if self.remaining == 0 {
+        if self.is_empty() {
             return Err(Error::LineTable);
         }
         // SAFETY: the contract of `new`. Read only a byte within the declared table.
         let byte = unsafe { M::u8(self.address) }.map_err(|_| Error::ReadMemory)?;
         self.address = self.address.wrapping_add(1);
-        self.remaining -= 1;
         Ok(byte)
+    }
+
+    /// Skips `count` bytes without reading them.
+    #[inline(always)]
+    fn skip(&mut self, count: usize) -> Result<(), Error> {
+        if self.end.wrapping_sub(self.address) < count {
+            return Err(Error::LineTable);
+        }
+        self.address = self.address.wrapping_add(count);
+        Ok(())
+    }
+
+    /// A varint, for a reader without checks: at most six bytes, their payload bits unchecked,
+    /// cut short at the end of the table.
+    #[inline(always)]
+    fn plain_varint(&mut self) -> u32 {
+        let mut value = 0u32;
+        for shift in (0..32).step_by(6) {
+            if self.is_empty() {
+                break;
+            }
+            // SAFETY: the contract of `new`. Read only a byte within the declared table.
+            let Ok(byte) = (unsafe { M::u8(self.address) }) else {
+                break;
+            };
+            self.address = self.address.wrapping_add(1);
+            value |= u32::from(byte & 63) << shift;
+            if byte & 64 == 0 {
+                break;
+            }
+        }
+        value
     }
 }
 

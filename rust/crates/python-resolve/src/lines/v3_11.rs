@@ -11,20 +11,29 @@ pub(super) fn line_number<M: Memory>(
 ) -> Result<i32, Error> {
     let mut line = first;
     let mut end = 0i32;
-    while table.remaining != 0 {
+    while !table.is_empty() {
         let header = table.next()?;
         if M::CHECKED && header & 0x80 == 0 {
             return Err(Error::LineTable);
         }
         let code = (header >> 3) & 15;
+        // The column bytes are read only to be checked.
         let delta = match code {
             0..=9 => {
-                payload(&mut table)?;
+                if M::CHECKED {
+                    payload(&mut table)?;
+                } else {
+                    table.skip(1)?;
+                }
                 0
             }
             10..=12 => {
-                payload(&mut table)?;
-                payload(&mut table)?;
+                if M::CHECKED {
+                    payload(&mut table)?;
+                    payload(&mut table)?;
+                } else {
+                    table.skip(2)?;
+                }
                 i32::from(code - 10)
             }
             13 | 14 => {
@@ -72,11 +81,14 @@ fn payload<M: Memory>(table: &mut Table<M>) -> Result<u8, Error> {
 
 #[inline(always)]
 fn varint<M: Memory>(table: &mut Table<M>) -> Result<u32, Error> {
+    if !M::CHECKED {
+        return Ok(table.plain_varint());
+    }
     let mut value = 0u32;
     for shift in (0..32).step_by(6) {
         let byte = payload(table)?;
         let part = u32::from(byte & 63);
-        if M::CHECKED && part > u32::MAX >> shift {
+        if part > u32::MAX >> shift {
             return Err(Error::LineTable);
         }
         value |= part << shift;
@@ -145,19 +157,32 @@ mod tests {
         assert_eq!(decode(&table, 10, 30).unwrap(), -1);
     }
 
+    /// Bad headers, truncated entries, and varints too long for 32 bits.
+    const MALFORMED: [&[u8]; 8] = [
+        &[0],
+        &[0x80],
+        &[0x80, 0x80],
+        &[0xd0, 0],
+        &[0xe8, 0x40],
+        &[0xf0, 0, 0, 0],
+        &[0xe8, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x04],
+        &[0xe8, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0],
+    ];
+
+    /// Without the checks a malformed table gives some line, read within the table.
+    #[test]
+    fn plain_loads_stay_within_malformed_tables() {
+        for table in MALFORMED {
+            for offset in [0, 2, 30] {
+                let _ = line_number(direct_table(table), 10, offset);
+            }
+        }
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn malformed_locations_fail_without_panics_or_unbounded_varints() {
-        for table in [
-            &[0][..],
-            &[0x80],
-            &[0x80, 0x80],
-            &[0xd0, 0],
-            &[0xe8, 0x40],
-            &[0xf0, 0, 0, 0],
-            &[0xe8, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x04],
-            &[0xe8, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0],
-        ] {
+        for table in MALFORMED {
             assert!(decode(table, 10, 0).is_err(), "{table:?}");
         }
         // Validate the next header only when the requested offset needs it.

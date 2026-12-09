@@ -123,16 +123,6 @@ impl<T: Types, M: Memory> Resolver<T, M> {
         }
     }
 
-    /// The frame's line as [`Lines`] selects it, -1 for an instruction without one.
-    ///
-    /// # Safety
-    ///
-    /// `M`'s preconditions hold for the frame's code object and its line table.
-    pub unsafe fn line(&self, frame: &Frame) -> Result<i32, Error> {
-        // SAFETY: the caller's contract.
-        unsafe { lines::resolve::<T, M>(frame, self.lines) }
-    }
-
     /// The text of the string at `offset` of the code object at `code`.
     ///
     /// # Safety
@@ -203,6 +193,17 @@ impl<T: Types> Resolver<T, Kindasafe> {
         }
         Ok(&self.frames)
     }
+}
+
+/// The frame's line as `mode` selects it, -1 for an instruction without one.
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the frame's code object and its line table.
+#[inline(always)]
+pub unsafe fn line<T: Types, M: Memory>(frame: &Frame, mode: Lines) -> Result<i32, Error> {
+    // SAFETY: the caller's contract.
+    unsafe { lines::resolve::<T, M>(frame, mode) }
 }
 
 // The helpers below read through `M`: each one's safety contract is `M`'s preconditions for
@@ -278,5 +279,5 @@ unsafe fn read_into<M: Memory>(addr: usize, out: &mut [u8]) -> Result<(), Error>
     unsafe { M::copy(out, addr) }.map_err(|_| Error::ReadMemory)
 }
 
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 static METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
