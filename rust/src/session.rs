@@ -16,6 +16,7 @@ use crate::{
 };
 use libflate::gzip::Encoder;
 use prost::Message;
+use ureq::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use uuid::Uuid;
 
 const LOG_TAG: &str = "Pyroscope::Session";
@@ -138,30 +139,39 @@ impl Session {
         let req = Self::gzip(&req.encode_to_vec())?;
 
         let (url, url_auth) = http::push_url(&self.config.url)?;
-        let mut headers = Vec::with_capacity(6 + self.config.http_headers.len());
+        let mut headers = HeaderMap::with_capacity(6 + self.config.http_headers.len());
         if let Some(auth) = url_auth {
-            headers.push(("Authorization".to_string(), auth));
+            headers.append(header::AUTHORIZATION, HeaderValue::try_from(auth)?);
         }
-        headers.push((
-            "User-Agent".to_string(),
-            format!(
+        headers.append(
+            header::USER_AGENT,
+            HeaderValue::try_from(format!(
                 "pyroscope-rs/{}/{} ureq",
                 self.config.spy_name, self.config.spy_version
-            ),
-        ));
-        headers.push(("Content-Type".to_string(), "application/proto".to_string()));
-        headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+            ))?,
+        );
+        headers.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/proto"),
+        );
+        headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         if let Some(basic_auth) = &self.config.basic_auth {
-            headers.push((
-                "Authorization".to_string(),
-                http::basic_auth(&basic_auth.username, Some(&basic_auth.password)),
-            ));
+            headers.append(
+                header::AUTHORIZATION,
+                HeaderValue::try_from(http::basic_auth(
+                    &basic_auth.username,
+                    Some(&basic_auth.password),
+                ))?,
+            );
         }
         if let Some(tenant_id) = &self.config.tenant_id {
-            headers.push(("X-Scope-OrgID".to_string(), tenant_id.clone()));
+            headers.append(
+                HeaderName::from_static("x-scope-orgid"),
+                HeaderValue::try_from(tenant_id)?,
+            );
         }
         for (k, v) in &self.config.http_headers {
-            headers.push((k.clone(), v.clone()));
+            headers.append(HeaderName::try_from(k)?, HeaderValue::try_from(v)?);
         }
 
         let response = client.post(url, headers, &req)?;

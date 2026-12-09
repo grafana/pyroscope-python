@@ -21,6 +21,12 @@ pub enum PyroscopeError {
     InvalidUri(#[from] ureq::http::uri::InvalidUri),
 
     #[error(transparent)]
+    InvalidHeaderName(#[from] ureq::http::header::InvalidHeaderName),
+
+    #[error(transparent)]
+    InvalidHeaderValue(#[from] ureq::http::header::InvalidHeaderValue),
+
+    #[error(transparent)]
     TimeSource(#[from] std::time::SystemTimeError),
 
     #[error(transparent)]

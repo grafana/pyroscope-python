@@ -6,7 +6,9 @@
 //!   created: `HTTP_PROXY` or `HTTPS_PROXY` by the request's scheme, else
 //!   `ALL_PROXY`, with curl's `NO_PROXY` rules and no proxy in a CGI process;
 //! - 307 and 308 redirects re-send the POST with its body, and drop
-//!   credentials when they leave the origin.
+//!   credentials when they leave the origin;
+//! - ports are checked as the url crate did: `http::Uri` accepts any port
+//!   text and ureq then connects to the scheme's default port.
 
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -14,7 +16,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::percent_decode_str;
-use ureq::http::{Response, StatusCode, Uri, header};
+use ureq::http::header::{self, HeaderMap, HeaderName};
+use ureq::http::{Method, Request, Response, StatusCode, Uri};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body, Proxy};
 
@@ -23,17 +26,23 @@ use crate::error::{PyroscopeError, Result};
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 10;
 /// Headers reqwest removes when a redirect changes scheme, host or port.
-const CROSS_ORIGIN_REMOVED: [&str; 5] = [
-    "authorization",
-    "cookie",
-    "cookie2",
-    "proxy-authorization",
-    "www-authenticate",
+static CROSS_ORIGIN_REMOVED: [HeaderName; 5] = [
+    header::AUTHORIZATION,
+    header::COOKIE,
+    HeaderName::from_static("cookie2"),
+    header::PROXY_AUTHORIZATION,
+    header::WWW_AUTHENTICATE,
 ];
 
+/// One agent per proxy, each with the proxy and the upload timeout in its own
+/// config: ureq caches an agent's TLS connector only for requests that use the
+/// agent's config, so a request-level config would rebuild it, and reload the
+/// CA certificates, for every new connection.
 pub struct Client {
-    agent: Agent,
-    proxies: Proxies,
+    no_proxy: String,
+    direct: Agent,
+    http_proxy: Option<Agent>,
+    https_proxy: Option<Agent>,
 }
 
 impl Client {
@@ -44,19 +53,23 @@ impl Client {
     }
 
     fn with_proxies(proxies: Proxies) -> Self {
-        let tls_config = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let config = Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .tls_config(tls_config)
-            .build();
         Self {
-            agent: Agent::new_with_config(config),
-            proxies,
+            no_proxy: proxies.no_proxy,
+            direct: agent(None),
+            http_proxy: proxies.http.map(|p| agent(Some(p))),
+            https_proxy: proxies.https.map(|p| agent(Some(p))),
+        }
+    }
+
+    fn agent_for(&self, uri: &Uri) -> &Agent {
+        let proxied = match uri.scheme_str() {
+            Some("http") => self.http_proxy.as_ref(),
+            Some("https") => self.https_proxy.as_ref(),
+            _ => None,
+        };
+        match (proxied, uri.host()) {
+            (Some(agent), Some(host)) if !no_proxy_matches(&self.no_proxy, host) => agent,
+            _ => &self.direct,
         }
     }
 
@@ -65,22 +78,25 @@ impl Client {
     pub fn post(
         &self,
         mut url: Uri,
-        mut headers: Vec<(String, String)>,
+        mut headers: HeaderMap,
         body: &[u8],
     ) -> Result<Response<Body>> {
         let deadline = Instant::now() + TIMEOUT;
-        for _ in 0..=MAX_REDIRECTS {
-            let mut request = self
-                .agent
-                .post(url.clone())
-                .config()
-                .proxy(self.proxies.for_uri(&url))
-                .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
-                .build();
-            for (name, value) in &headers {
-                request = request.header(name, value);
+        for hop in 0..=MAX_REDIRECTS {
+            let agent = self.agent_for(&url);
+            let mut request = Request::new(body);
+            *request.method_mut() = Method::POST;
+            *request.uri_mut() = url.clone();
+            *request.headers_mut() = headers.clone();
+            if hop > 0 {
+                // Only redirects need a request-level config, for the time left.
+                // It reuses the agent's TLS connector but never caches one.
+                request = agent
+                    .configure_request(request)
+                    .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
+                    .build();
             }
-            let response = request.send(body)?;
+            let response = agent.run(request)?;
             if !matches!(
                 response.status(),
                 StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
@@ -96,11 +112,9 @@ impl Client {
                 return Ok(response);
             };
             if !same_origin(&url, &next) {
-                headers.retain(|(name, _)| {
-                    !CROSS_ORIGIN_REMOVED
-                        .iter()
-                        .any(|removed| name.eq_ignore_ascii_case(removed))
-                });
+                for name in &CROSS_ORIGIN_REMOVED {
+                    headers.remove(name);
+                }
             }
             url = next;
         }
@@ -108,19 +122,39 @@ impl Client {
     }
 }
 
+fn agent(proxy: Option<Proxy>) -> Agent {
+    let tls_config = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let config = Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(proxy)
+        .timeout_global(Some(TIMEOUT))
+        .tls_config(tls_config)
+        .build();
+    Agent::new_with_config(config)
+}
+
 /// The Push endpoint under the server URL, and a Basic `Authorization` header
 /// for the credentials in its userinfo.
 pub fn push_url(server: &str) -> Result<(Uri, Option<String>)> {
     let server: Uri = server.parse()?;
     let (Some(scheme), Some(authority)) = (server.scheme_str(), server.authority()) else {
-        return Err(PyroscopeError::new(&format!(
-            "server address {server} needs a scheme and a host"
-        )));
+        return Err(PyroscopeError::new(
+            "server address needs a scheme and a host",
+        ));
     };
     let (auth, host) = match authority.as_str().rsplit_once('@') {
         Some((userinfo, host)) => (userinfo_auth(userinfo), host),
         None => (None, authority.as_str()),
     };
+    if !valid_port(host) {
+        return Err(PyroscopeError::new(&format!(
+            "server address {scheme}://{host} has an invalid port"
+        )));
+    }
     let path = server.path().trim_end_matches('/');
     let query = server.query().map(|q| format!("?{q}")).unwrap_or_default();
     let url = format!("{scheme}://{host}{path}/push.v1.PusherService/Push{query}").parse()?;
@@ -145,28 +179,131 @@ fn userinfo_auth(userinfo: &str) -> Option<String> {
     Some(basic_auth(&username, password.as_deref()))
 }
 
-/// Resolves a `Location` header against the request URL: absolute,
-/// scheme-relative, absolute-path and relative-path references.
-fn resolve_location(base: &Uri, location: &str) -> Option<Uri> {
-    if let Ok(uri) = location.parse::<Uri>()
-        && uri.scheme().is_some()
-    {
-        return Some(uri);
-    }
-    let scheme = base.scheme_str()?;
-    let authority = base.authority()?;
-    let resolved = if location.starts_with("//") {
-        format!("{scheme}:{location}")
-    } else if location.starts_with('/') {
-        format!("{scheme}://{authority}{location}")
-    } else if location.starts_with('?') {
-        format!("{scheme}://{authority}{}{location}", base.path())
-    } else {
-        let path = base.path();
-        let dir = &path[..=path.rfind('/')?];
-        format!("{scheme}://{authority}{dir}{location}")
+/// Whether the port of `host` (an authority without userinfo) is one the url
+/// crate accepted: decimal digits up to 65535, or empty for the default port.
+fn valid_port(host: &str) -> bool {
+    let port = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((_, "")) => return true,
+            Some((_, after)) => match after.strip_prefix(':') {
+                Some(port) => port,
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match host.split_once(':') {
+            Some((_, port)) => port,
+            None => return true,
+        },
     };
-    resolved.parse().ok()
+    port.is_empty() || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+}
+
+/// The URL a 307 or 308 `Location` header points to, if it is an http or
+/// https URL with a valid port.
+fn resolve_location(base: &Uri, location: &str) -> Option<Uri> {
+    let uri: Uri = resolve_reference(base, location)?.parse().ok()?;
+    let host = uri.authority()?.as_str();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    (matches!(uri.scheme_str(), Some("http" | "https")) && valid_port(host)).then_some(uri)
+}
+
+/// Resolves a URI reference against `base` as RFC 3986 section 5.2 does, dot
+/// segments removed. The fragment is dropped: it is not sent in requests.
+fn resolve_reference(base: &Uri, reference: &str) -> Option<String> {
+    let reference = reference.split_once('#').map_or(reference, |(r, _)| r);
+    let (scheme, rest) = match reference.find([':', '/', '?']) {
+        Some(i) if i > 0 && reference.as_bytes()[i] == b':' => {
+            (Some(&reference[..i]), &reference[i + 1..])
+        }
+        _ => (None, reference),
+    };
+    let (authority, rest) = match rest.strip_prefix("//") {
+        Some(rest) => {
+            let end = rest.find(['/', '?']).unwrap_or(rest.len());
+            (Some(&rest[..end]), &rest[end..])
+        }
+        None => (None, rest),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+
+    let (scheme, authority, path, query) = match (scheme, authority) {
+        (Some(scheme), _) => (scheme, authority, remove_dot_segments(path), query),
+        (None, Some(authority)) => (
+            base.scheme_str()?,
+            Some(authority),
+            remove_dot_segments(path),
+            query,
+        ),
+        (None, None) => {
+            let base_authority = base.authority().map(|a| a.as_str());
+            let (path, query) = if path.is_empty() {
+                (base.path().to_string(), query.or(base.query()))
+            } else if path.starts_with('/') {
+                (remove_dot_segments(path), query)
+            } else {
+                let base_path = base.path();
+                let merged = match base_path.rfind('/') {
+                    _ if base_authority.is_some() && base_path.is_empty() => format!("/{path}"),
+                    Some(i) => format!("{}{path}", &base_path[..=i]),
+                    None => path.to_string(),
+                };
+                (remove_dot_segments(&merged), query)
+            };
+            (base.scheme_str()?, base_authority, path, query)
+        }
+    };
+
+    let mut resolved = format!("{scheme}:");
+    if let Some(authority) = authority {
+        resolved.push_str("//");
+        resolved.push_str(authority);
+    }
+    resolved.push_str(&path);
+    if let Some(query) = query {
+        resolved.push('?');
+        resolved.push_str(query);
+    }
+    Some(resolved)
+}
+
+/// RFC 3986 section 5.2.4.
+fn remove_dot_segments(path: &str) -> String {
+    fn pop_segment(output: &mut String) {
+        let end = output.rfind('/').unwrap_or(0);
+        output.truncate(end);
+    }
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop_segment(&mut output);
+        } else if input == "/.." {
+            input = "/";
+            pop_segment(&mut output);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| start + i);
+            output.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    output
 }
 
 fn same_origin(a: &Uri, b: &Uri) -> bool {
@@ -212,19 +349,10 @@ impl Proxies {
             no_proxy: first(["NO_PROXY", "no_proxy"]),
         }
     }
-
-    fn for_uri(&self, uri: &Uri) -> Option<Proxy> {
-        if no_proxy_matches(&self.no_proxy, uri.host()?) {
-            return None;
-        }
-        match uri.scheme_str() {
-            Some("http") => self.http.clone(),
-            Some("https") => self.https.clone(),
-            _ => None,
-        }
-    }
 }
 
+/// HTTP proxies use `CONNECT`; SOCKS proxies need ureq's `socks-proxy`
+/// feature, without which ureq panics on them.
 fn parse_proxy(value: &str) -> Option<Proxy> {
     let uri: Uri = value.parse().ok()?;
     uri.authority()?;
@@ -302,21 +430,24 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::thread;
+    use ureq::http::HeaderValue;
 
-    fn proxies(vars: &[(&str, &str)]) -> Proxies {
+    fn client_with(vars: &[(&str, &str)]) -> Client {
         let vars: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Proxies::from_vars(false, |name| vars.get(name).cloned())
+        Client::with_proxies(Proxies::from_vars(false, |name| vars.get(name).cloned()))
     }
 
-    fn proxy_for(proxies: &Proxies, url: &str) -> Option<String> {
-        proxies
-            .for_uri(&url.parse().unwrap())
+    fn proxy_for(client: &Client, url: &str) -> Option<String> {
+        let agent = client.agent_for(&url.parse().unwrap());
+        agent
+            .config()
+            .proxy()
             .map(|p| format!("{}:{}", p.host(), p.port()))
     }
 
@@ -343,6 +474,11 @@ mod tests {
             (
                 "http://h/p?x=1&y=2",
                 "http://h/p/push.v1.PusherService/Push?x=1&y=2",
+            ),
+            ("http://h:/", "http://h:/push.v1.PusherService/Push"),
+            (
+                "http://[::1]:65535",
+                "http://[::1]:65535/push.v1.PusherService/Push",
             ),
         ];
         for (server, expected) in cases {
@@ -373,6 +509,42 @@ mod tests {
     }
 
     #[test]
+    fn push_url_rejects_invalid_ports_without_showing_credentials() {
+        for server in [
+            "http://localhost:65536/",
+            "http://localhost:typo/",
+            "http://localhost:+80/",
+            "http://user:secret@localhost:80x/",
+            "http://[::1]:99999/",
+        ] {
+            let err = push_url(server).unwrap_err().to_string();
+            assert!(err.contains("invalid port"), "{server}: {err}");
+            assert!(!err.contains("secret"), "{server}: {err}");
+        }
+    }
+
+    #[test]
+    fn ports_follow_the_url_crate() {
+        for valid in [
+            "h",
+            "h:",
+            "h:0",
+            "h:080",
+            "h:65535",
+            "[::1]",
+            "[::1]:",
+            "[::1]:443",
+        ] {
+            assert!(valid_port(valid), "{valid}");
+        }
+        for invalid in [
+            "h:65536", "h:typo", "h:+80", "h:-1", "h:1:2", "[::1]:x", "[::1]x", "[::1",
+        ] {
+            assert!(!valid_port(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
     fn basic_auth_matches_rfc_7617() {
         assert_eq!(
             basic_auth("Aladdin", Some("open sesame")),
@@ -383,42 +555,45 @@ mod tests {
 
     #[test]
     fn proxy_is_picked_by_scheme_with_all_proxy_as_fallback() {
-        let p = proxies(&[
+        let c = client_with(&[
             ("HTTP_PROXY", "http://h:1"),
             ("HTTPS_PROXY", "http://s:2"),
             ("ALL_PROXY", "http://a:3"),
         ]);
-        assert_eq!(proxy_for(&p, "http://x/"), Some("h:1".into()));
-        assert_eq!(proxy_for(&p, "https://x/"), Some("s:2".into()));
+        assert_eq!(proxy_for(&c, "http://x/"), Some("h:1".into()));
+        assert_eq!(proxy_for(&c, "https://x/"), Some("s:2".into()));
 
-        let p = proxies(&[("https_proxy", "s:2"), ("all_proxy", "http://a:3")]);
-        assert_eq!(proxy_for(&p, "http://x/"), Some("a:3".into()));
-        assert_eq!(proxy_for(&p, "https://x/"), Some("s:2".into()));
+        let c = client_with(&[("https_proxy", "s:2"), ("all_proxy", "http://a:3")]);
+        assert_eq!(proxy_for(&c, "http://x/"), Some("a:3".into()));
+        assert_eq!(proxy_for(&c, "https://x/"), Some("s:2".into()));
 
-        let p = proxies(&[("HTTPS_PROXY", "http://s:2")]);
-        assert_eq!(proxy_for(&p, "http://x/"), None);
+        let c = client_with(&[("HTTPS_PROXY", "http://s:2")]);
+        assert_eq!(proxy_for(&c, "http://x/"), None);
+
+        let c = client_with(&[("ALL_PROXY", "socks5h://s")]);
+        assert_eq!(proxy_for(&c, "https://x/"), Some("s:1080".into()));
     }
 
     #[test]
     fn proxy_variables_follow_reqwest_precedence() {
         // The uppercase variable wins when set, even when empty or invalid.
-        let p = proxies(&[
+        let c = client_with(&[
             ("HTTPS_PROXY", ""),
             ("https_proxy", "http://s:2"),
             ("ALL_PROXY", "http://a:3"),
         ]);
-        assert_eq!(proxy_for(&p, "https://x/"), Some("a:3".into()));
+        assert_eq!(proxy_for(&c, "https://x/"), Some("a:3".into()));
 
-        let p = proxies(&[("HTTPS_PROXY", "ftp://s:2"), ("ALL_PROXY", "http://a:3")]);
-        assert_eq!(proxy_for(&p, "https://x/"), Some("a:3".into()));
+        let c = client_with(&[("HTTPS_PROXY", "ftp://s:2"), ("ALL_PROXY", "http://a:3")]);
+        assert_eq!(proxy_for(&c, "https://x/"), Some("a:3".into()));
 
-        let p = Proxies::from_vars(true, |_| Some("http://s:2".into()));
-        assert_eq!(proxy_for(&p, "https://x/"), None);
+        let c = Client::with_proxies(Proxies::from_vars(true, |_| Some("http://s:2".into())));
+        assert_eq!(proxy_for(&c, "https://x/"), None);
     }
 
     #[test]
     fn no_proxy_follows_curl_rules() {
-        let p = proxies(&[
+        let c = client_with(&[
             ("HTTPS_PROXY", "http://s:2"),
             (
                 "NO_PROXY",
@@ -435,7 +610,7 @@ mod tests {
             "https://[::1]:8443/",
             "https://192.168.1.7/",
         ] {
-            assert_eq!(proxy_for(&p, bypassed), None, "{bypassed}");
+            assert_eq!(proxy_for(&c, bypassed), None, "{bypassed}");
         }
         for proxied in [
             "https://notexample.com/",
@@ -444,28 +619,98 @@ mod tests {
             "https://192.168.1.8/",
             "https://[::2]/",
         ] {
-            assert_eq!(proxy_for(&p, proxied), Some("s:2".into()), "{proxied}");
+            assert_eq!(proxy_for(&c, proxied), Some("s:2".into()), "{proxied}");
         }
 
-        let p = proxies(&[("HTTPS_PROXY", "http://s:2"), ("NO_PROXY", "*")]);
-        assert_eq!(proxy_for(&p, "https://example.com/"), None);
+        let c = client_with(&[("HTTPS_PROXY", "http://s:2"), ("NO_PROXY", "*")]);
+        assert_eq!(proxy_for(&c, "https://example.com/"), None);
         // Like reqwest, `*` is a domain entry and does not cover IP hosts.
-        assert_eq!(proxy_for(&p, "https://10.0.0.1/"), Some("s:2".into()));
+        assert_eq!(proxy_for(&c, "https://10.0.0.1/"), Some("s:2".into()));
+    }
+
+    #[test]
+    fn references_resolve_as_in_rfc_3986() {
+        // RFC 3986 sections 5.4.1 and 5.4.2, without fragments in the results.
+        let base: Uri = "http://a/b/c/d;p?q".parse().unwrap();
+        let cases = [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q"),
+            ("g#s", "http://a/b/c/g"),
+            ("g?y#s", "http://a/b/c/g?y"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("../../../g", "http://a/g"),
+            ("../../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"),
+            ("g#s/./x", "http://a/b/c/g"),
+            ("g#s/../x", "http://a/b/c/g"),
+            ("http:g", "http:g"),
+            ("http://o/a/./b/../c", "http://o/a/c"),
+        ];
+        for (reference, expected) in cases {
+            assert_eq!(
+                resolve_reference(&base, reference).as_deref(),
+                Some(expected),
+                "{reference}"
+            );
+        }
     }
 
     #[test]
     fn locations_resolve_against_the_request_url() {
-        let base: Uri = "http://h:1/a/b/push?x=1".parse().unwrap();
+        let base: Uri = "http://h:1/prefix/push.v1.PusherService/Push?x=1"
+            .parse()
+            .unwrap();
         let cases = [
             ("https://o/p", "https://o/p"),
             ("//o:2/p", "http://o:2/p"),
             ("/p?q=1", "http://h:1/p?q=1"),
-            ("next", "http://h:1/a/b/next"),
-            ("?y=2", "http://h:1/a/b/push?y=2"),
+            ("next", "http://h:1/prefix/push.v1.PusherService/next"),
+            ("../collector", "http://h:1/prefix/collector"),
+            ("?y=2", "http://h:1/prefix/push.v1.PusherService/Push?y=2"),
         ];
         for (location, expected) in cases {
             let resolved = resolve_location(&base, location).unwrap();
             assert_eq!(resolved.to_string(), expected, "{location}");
+        }
+        for unfollowed in [
+            "http://o:65536/p",
+            "//o:typo/p",
+            "ftp://o/p",
+            "http:g",
+            "http://o/ p",
+        ] {
+            assert_eq!(resolve_location(&base, unfollowed), None, "{unfollowed}");
         }
     }
 
@@ -536,6 +781,52 @@ mod tests {
         (port, rx)
     }
 
+    /// A SOCKS5 proxy without authentication. It relays one connection and
+    /// reports the destination it was asked for.
+    fn socks5() -> (u16, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut greeting = [0; 2];
+            client.read_exact(&mut greeting).unwrap();
+            let mut methods = vec![0; usize::from(greeting[1])];
+            client.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&0), "{methods:?}");
+            client.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 4];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!(request[..3], [5, 1, 0], "CONNECT");
+            let host = match request[3] {
+                1 => {
+                    let mut ip = [0; 4];
+                    client.read_exact(&mut ip).unwrap();
+                    Ipv4Addr::from(ip).to_string()
+                }
+                3 => {
+                    let mut len = [0; 1];
+                    client.read_exact(&mut len).unwrap();
+                    let mut name = vec![0; usize::from(len[0])];
+                    client.read_exact(&mut name).unwrap();
+                    String::from_utf8(name).unwrap()
+                }
+                address_type => panic!("address type {address_type}"),
+            };
+            let mut port = [0; 2];
+            client.read_exact(&mut port).unwrap();
+            let port = u16::from_be_bytes(port);
+            let mut upstream = TcpStream::connect((host.as_str(), port)).unwrap();
+            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            tx.send(format!("{host}:{port}")).unwrap();
+            let mut from_upstream = upstream.try_clone().unwrap();
+            let mut to_client = client.try_clone().unwrap();
+            thread::spawn(move || std::io::copy(&mut from_upstream, &mut to_client));
+            let _ = std::io::copy(&mut client, &mut upstream);
+        });
+        (port, rx)
+    }
+
     fn redirect(status: &str, location: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -549,19 +840,25 @@ mod tests {
         )
     }
 
-    fn upload_headers() -> Vec<(String, String)> {
-        [
-            ("Authorization", "Basic dXNlcjpwYXNz"),
-            ("X-Scope-OrgID", "tenant"),
-            ("Content-Encoding", "gzip"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+    fn upload_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Basic dXNlcjpwYXNz"),
+            ("x-scope-orgid", "tenant"),
+            ("content-encoding", "gzip"),
+            ("x-extra", "1"),
+            ("x-extra", "2"),
+        ] {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        headers
     }
 
     fn client() -> Client {
-        Client::with_proxies(proxies(&[]))
+        client_with(&[])
     }
 
     #[test]
@@ -578,6 +875,8 @@ mod tests {
         assert_eq!(got.header("authorization"), ["Basic dXNlcjpwYXNz"]);
         assert_eq!(got.header("x-scope-orgid"), ["tenant"]);
         assert_eq!(got.header("content-encoding"), ["gzip"]);
+        assert_eq!(got.header("x-extra"), ["1", "2"]);
+        assert_eq!(got.header("content-length"), ["7"]);
         assert_eq!(got.body, b"payload");
     }
 
@@ -618,6 +917,29 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "opens sockets")]
+    fn post_removes_dot_segments_from_redirect_targets() {
+        let (port, rx) = serve(vec![
+            redirect("307 Temporary Redirect", "../collector"),
+            ok(""),
+        ]);
+        let url = format!("http://127.0.0.1:{port}/prefix/push.v1.PusherService/Push")
+            .parse()
+            .unwrap();
+        let response = client().post(url, upload_headers(), b"payload").unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let lines: Vec<String> = rx.iter().take(2).map(|got| got.request_line).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /prefix/push.v1.PusherService/Push HTTP/1.1",
+                "POST /prefix/collector HTTP/1.1"
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens sockets")]
     fn post_drops_credentials_on_a_cross_origin_redirect() {
         let (target_port, target_rx) = serve(vec![ok("")]);
         let (port, rx) = serve(vec![redirect(
@@ -633,17 +955,23 @@ mod tests {
         assert_eq!(got.request_line, "POST /push HTTP/1.1");
         assert!(got.header("authorization").is_empty());
         assert_eq!(got.header("x-scope-orgid"), ["tenant"]);
+        assert_eq!(got.header("x-extra"), ["1", "2"]);
         assert_eq!(got.body, b"payload");
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "opens sockets")]
     fn post_returns_other_redirects_unfollowed() {
-        let (port, rx) = serve(vec![redirect("301 Moved Permanently", "/moved")]);
-        let url = format!("http://127.0.0.1:{port}/push").parse().unwrap();
-        let response = client().post(url, upload_headers(), b"payload").unwrap();
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(rx.recv().unwrap().request_line, "POST /push HTTP/1.1");
+        for (status, location) in [
+            ("301 Moved Permanently", "/moved"),
+            ("307 Temporary Redirect", "http://127.0.0.1:65536/push"),
+        ] {
+            let (port, rx) = serve(vec![redirect(status, location)]);
+            let url = format!("http://127.0.0.1:{port}/push").parse().unwrap();
+            let response = client().post(url, upload_headers(), b"payload").unwrap();
+            assert_eq!(response.status().as_str(), &status[..3], "{status}");
+            assert_eq!(rx.recv().unwrap().request_line, "POST /push HTTP/1.1");
+        }
     }
 
     #[test]
@@ -656,5 +984,25 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/push").parse().unwrap();
         assert!(client().post(url, upload_headers(), b"payload").is_err());
         assert_eq!(rx.iter().take(MAX_REDIRECTS + 1).count(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens sockets")]
+    fn post_goes_through_a_socks5_proxy() {
+        // socks5h sends the host name to the proxy, socks5 resolves it first.
+        for (scheme, host) in [("socks5h", "localhost"), ("socks5", "127.0.0.1")] {
+            let (origin, rx) = serve(vec![ok("")]);
+            let (socks, socks_rx) = socks5();
+            let proxy = format!("{scheme}://127.0.0.1:{socks}");
+            let client = client_with(&[("ALL_PROXY", &proxy)]);
+            let url = format!("http://{host}:{origin}/push").parse().unwrap();
+            let response = client.post(url, upload_headers(), b"payload").unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{scheme}");
+
+            assert_eq!(socks_rx.recv().unwrap(), format!("{host}:{origin}"));
+            let got = rx.recv().unwrap();
+            assert_eq!(got.request_line, "POST /push HTTP/1.1", "{scheme}");
+            assert_eq!(got.body, b"payload", "{scheme}");
+        }
     }
 }

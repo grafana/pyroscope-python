@@ -45,7 +45,7 @@ pretty_env_logger = "0.5"
 log = "0.4"
 libc = "0.2"
 thiserror = "2.0"
-ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "socks-proxy"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 percent-encoding = "2.3"
 uuid = { version = "1.20.0", features = ["v4"] }
