@@ -43,7 +43,7 @@ extern crate std;
 pub mod memory;
 pub mod thread_state;
 
-pub use memory::{Kindasafe, Memory};
+pub use memory::{Direct, Kindasafe, Memory};
 
 use pyroscope_python_offsets as layout;
 use pyroscope_ringbuffer::{Consumer, RingBuffer};
@@ -102,6 +102,15 @@ pub struct Frame {
     pub code: usize,
     /// `prev_instr` on 3.11 and 3.12, `instr_ptr` from 3.13.
     pub instr: usize,
+}
+
+/// The frames of a walk, innermost first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stack<'a> {
+    pub frames: &'a [Frame],
+    /// Frames on the root side are missing: the output was full, or the walk reached its
+    /// frame limit.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,13 +216,34 @@ pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
     unwind_thread(thread_state::current(), frames, 1)
 }
 
+/// Walks the chain of `tstate` into `frames`, innermost first, visiting at most `MAX_VISITED`
+/// frames, skipped ones included. A full output or the limit truncates the stack on the root
+/// side. Frames that CPython does not report yet, 3.11's incomplete frames, are skipped.
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the chain of `tstate` and the code objects it references. With
+/// [`Direct`], `tstate` is the calling thread's attached thread state and the thread holds
+/// the GIL.
+pub unsafe fn unwind_thread_state<M: Memory, const MAX_VISITED: usize>(
+    tstate: usize,
+    frames: &mut [Frame],
+) -> Result<Stack<'_>, Error> {
+    if tstate == 0 {
+        return Err(Error::NoThreadState);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { walk::<M, MAX_VISITED, true, true>(tstate, frames) }
+}
+
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {
     let result = if tstate == 0 {
         Err(Error::NoThreadState)
     } else {
         // SAFETY: the interrupted thread's chain, under the recovery preconditions documented
         // at crate level.
-        unsafe { walk::<Kindasafe>(tstate, frames) }
+        unsafe { walk::<Kindasafe, MAX_FRAMES, false, false>(tstate, frames) }
+            .map(|stack| stack.frames)
     };
     result.inspect_err(|error| {
         let counter = match error {
@@ -235,34 +265,56 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
 unsafe fn current_frame<M: Memory>(tstate: usize) -> Result<usize, Error> {
     // SAFETY: the caller's contract.
     let frame = unsafe { read_word::<M>(tstate, layout::THREAD_FRAME) }?;
+    // The cframe is null while the thread state is initialized.
+    #[cfg(not(Py_3_13))]
+    if frame == 0 {
+        return Ok(0);
+    }
     #[cfg(not(Py_3_13))]
     // SAFETY: the caller's contract, for the thread state's cframe.
     let frame = unsafe { read_word::<M>(frame, layout::CFRAME_FRAME) }?;
     Ok(frame)
 }
 
+/// Walks the chain of `tstate`. With `PARTIAL` a truncated stack keeps its innermost frames,
+/// without it the walk fails with [`Error::Truncated`].
+///
 /// # Safety
 ///
 /// `M`'s preconditions hold for the chain of `tstate` and the code objects it references.
-unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+#[inline(always)]
+unsafe fn walk<
+    M: Memory,
+    const MAX_VISITED: usize,
+    const PARTIAL: bool,
+    const SKIP_INCOMPLETE: bool,
+>(
+    tstate: usize,
+    frames: &mut [Frame],
+) -> Result<Stack<'_>, Error> {
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
     // SAFETY (every read below): the caller's contract.
     let mut frame = unsafe { current_frame::<M>(tstate) }?;
     let mut visited = 0;
     let mut pushed = 0;
+    let mut truncated = false;
     while frame != 0 {
-        if visited == MAX_FRAMES {
-            return Err(Error::Truncated);
+        if visited == MAX_VISITED {
+            if !PARTIAL {
+                return Err(Error::Truncated);
+            }
+            truncated = true;
+            break;
         }
         visited += 1;
         let previous = unsafe { read_word::<M>(frame, layout::PREVIOUS) }?;
         #[cfg(Py_3_12)]
         {
             let owner = unsafe { read_u8::<M>(frame, layout::OWNER) }?;
-            if owner > MAX_OWNER {
+            if M::CHECKED && owner > MAX_OWNER {
                 return Err(Error::InvalidFrameOwner);
             }
-            if SKIP_OWNERS & (1 << owner) != 0 {
+            if SKIP_OWNERS & 1u8.wrapping_shl(owner.into()) != 0 {
                 frame = previous;
                 continue;
             }
@@ -273,25 +325,59 @@ unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame
         if executable == 0 || unsafe { read_word::<M>(executable, OB_TYPE) }? != code_type {
             return Err(Error::InvalidCodeType);
         }
-        *frames.get_mut(pushed).ok_or(Error::Truncated)? = Frame {
+        #[cfg(not(Py_3_12))]
+        if SKIP_INCOMPLETE && unsafe { incomplete::<M>(frame, executable, instr) }? {
+            frame = previous;
+            continue;
+        }
+        let Some(slot) = frames.get_mut(pushed) else {
+            if !PARTIAL {
+                return Err(Error::Truncated);
+            }
+            truncated = true;
+            break;
+        };
+        *slot = Frame {
             code: executable,
             instr,
         };
         pushed += 1;
         frame = previous;
     }
-    if pushed == 0 {
-        // pre 3.15 - current frame null (no python code)
-        // 3.15 only the skipped base frame (no python code), or a null frame from a stale tstate
-        return Err(Error::EmptyStack); // render as dropped in pprof instead of emtpy stack
+    if pushed == 0 && !truncated {
+        // Before 3.15 a null current frame; from 3.15 only the skipped base frame, or a null
+        // frame of a stale thread state.
+        return Err(Error::EmptyStack);
     }
-    Ok(&frames[..pushed])
+    Ok(Stack {
+        frames: &frames[..pushed],
+        truncated,
+    })
+}
+
+/// CPython 3.11's `_PyFrame_IsIncomplete`: the frame has not reached its first traceable
+/// instruction.
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the frame and its code object.
+#[cfg(not(Py_3_12))]
+#[inline(always)]
+unsafe fn incomplete<M: Memory>(frame: usize, code: usize, instr: usize) -> Result<bool, Error> {
+    // SAFETY: the caller's contract.
+    let owner = unsafe { read_u8::<M>(frame, layout::OWNER) }?;
+    // SAFETY: the caller's contract.
+    let first = unsafe { M::u32(code.wrapping_add(layout::CO_FIRSTTRACEABLE)) }
+        .map_err(|_| Error::Read)? as i32;
+    let first = code
+        .wrapping_add(layout::CO_CODE_ADAPTIVE)
+        .wrapping_add_signed(first as isize * layout::CODEUNIT_SIZE as isize);
+    Ok(owner != layout::FRAME_OWNED_BY_GENERATOR && instr < first)
 }
 
 /// # Safety
 ///
 /// `M`'s preconditions hold for the byte at `base + offset`.
-#[cfg(Py_3_12)]
 #[inline(always)]
 unsafe fn read_u8<M: Memory>(base: usize, offset: usize) -> Result<u8, Error> {
     // SAFETY: the caller's contract.
@@ -335,14 +421,7 @@ mod tests {
         unsafe { kindasafe_init::init() }.unwrap();
     }
 
-    // Unit tests do not link libpython. Only this symbol's address is used, never its contents.
-    #[unsafe(export_name = "PyCode_Type")]
-    static CODE_TYPE: usize = 0;
-
-    fn set(memory: &mut [usize], offset: usize, value: usize) {
-        assert_eq!(offset % size_of::<usize>(), 0);
-        memory[offset / size_of::<usize>()] = value;
-    }
+    use super::chain::set;
 
     #[test]
     fn drop_counts_are_consumed_once_per_profile() {
@@ -735,6 +814,271 @@ mod tests {
         assert_eq!(
             METRICS.truncated.load(Ordering::Relaxed),
             truncated_before + 3
+        );
+    }
+}
+
+/// Synthetic frame chains, read through either reader.
+#[cfg(test)]
+mod chain {
+    use super::*;
+    use std::{vec, vec::Vec};
+
+    // Unit tests do not link libpython. Only this symbol's address is used, never its contents.
+    const TYPE_WORDS: usize = size_of::<pyo3_ffi::PyTypeObject>() / size_of::<usize>();
+    #[unsafe(export_name = "PyCode_Type")]
+    static mut CODE_TYPE: [usize; TYPE_WORDS] = [0; TYPE_WORDS];
+
+    pub(super) fn set(memory: &mut [usize], offset: usize, value: usize) {
+        assert_eq!(offset % size_of::<usize>(), 0);
+        memory[offset / size_of::<usize>()] = value;
+    }
+
+    fn set_byte(memory: &mut [usize], offset: usize, value: u8) {
+        let word = &mut memory[offset / size_of::<usize>()];
+        let mut bytes = word.to_ne_bytes();
+        bytes[offset % size_of::<usize>()] = value;
+        *word = usize::from_ne_bytes(bytes);
+    }
+
+    /// A frame of a [`Chain`]: a code frame, or one the walker skips.
+    #[derive(Clone, Copy)]
+    pub(super) enum Kind {
+        Code,
+        /// A frame owned by the C stack or the interpreter, from 3.12.
+        #[cfg(Py_3_12)]
+        Shim,
+        /// 3.11: a thread's frame before its first traceable instruction.
+        #[cfg(not(Py_3_12))]
+        Incomplete,
+    }
+
+    /// A thread state and its chain, innermost frame first, all frames running one code.
+    pub(super) struct Chain {
+        tstate: Vec<usize>,
+        _cframe: Vec<usize>,
+        #[cfg_attr(Py_3_12, allow(dead_code))]
+        frames: Vec<Vec<usize>>,
+        instrs: Vec<usize>,
+        code: Vec<usize>,
+    }
+
+    impl Chain {
+        pub(super) fn new(kinds: &[Kind]) -> Self {
+            let mut code = vec![0usize; 64];
+            set(&mut code, OB_TYPE, (&raw const CODE_TYPE) as usize);
+            // 3.11: the first traceable instruction is the second.
+            #[cfg(not(Py_3_12))]
+            set_byte(&mut code, layout::CO_FIRSTTRACEABLE, 1);
+            let code_addr = code.as_ptr() as usize;
+            let mut frames: Vec<Vec<usize>> = kinds.iter().map(|_| vec![0usize; 16]).collect();
+            let mut instrs = vec![0; frames.len()];
+            for index in (0..frames.len()).rev() {
+                let previous = frames
+                    .get(index + 1)
+                    .map_or(0, |frame| frame.as_ptr() as usize);
+                let frame = &mut frames[index];
+                set(frame, layout::PREVIOUS, previous);
+                set(frame, layout::EXECUTABLE, code_addr);
+                instrs[index] = code_addr + layout::CO_CODE_ADAPTIVE + 2 * index + 2;
+                match kinds[index] {
+                    Kind::Code => {}
+                    #[cfg(Py_3_12)]
+                    Kind::Shim => {
+                        set_byte(frame, layout::OWNER, SKIP_OWNERS.trailing_zeros() as u8)
+                    }
+                    #[cfg(not(Py_3_12))]
+                    Kind::Incomplete => instrs[index] = code_addr + layout::CO_CODE_ADAPTIVE,
+                }
+                set(frame, layout::INSTR, instrs[index]);
+            }
+            let first = frames.first().map_or(0, |frame| frame.as_ptr() as usize);
+            let mut tstate = vec![0usize; 32];
+            #[cfg(Py_3_13)]
+            let cframe = {
+                set(&mut tstate, layout::THREAD_FRAME, first);
+                vec![]
+            };
+            #[cfg(not(Py_3_13))]
+            let cframe = {
+                let mut cframe = vec![0usize; 4];
+                set(&mut cframe, layout::CFRAME_FRAME, first);
+                set(&mut tstate, layout::THREAD_FRAME, cframe.as_ptr() as usize);
+                cframe
+            };
+            Self {
+                tstate,
+                _cframe: cframe,
+                frames,
+                instrs,
+                code,
+            }
+        }
+
+        pub(super) fn tstate(&self) -> usize {
+            self.tstate.as_ptr() as usize
+        }
+
+        /// The frames the walker reports for the frames at `indices`.
+        pub(super) fn frames(&self, indices: impl IntoIterator<Item = usize>) -> Vec<Frame> {
+            let code = self.code.as_ptr() as usize;
+            indices
+                .into_iter()
+                .map(|index| Frame {
+                    code,
+                    instr: self.instrs[index],
+                })
+                .collect()
+        }
+
+        /// Clears the thread state's current frame (or, before 3.13, its cframe pointer).
+        pub(super) fn clear_current(&mut self) {
+            set(&mut self.tstate, layout::THREAD_FRAME, 0);
+        }
+
+        #[cfg(not(Py_3_12))]
+        pub(super) fn frame_mut(&mut self, index: usize) -> &mut [usize] {
+            &mut self.frames[index]
+        }
+    }
+
+    /// Walks the chain with `M`, visiting at most `MAX` frames.
+    pub(super) fn walk<M: Memory, const MAX: usize>(
+        chain: &Chain,
+        output: &mut [Frame],
+    ) -> Result<(Vec<Frame>, bool), Error> {
+        // SAFETY: the chain's memory is live and unchanged during the walk; kindasafe recovery
+        // is initialized for a checked reader.
+        let stack = unsafe { unwind_thread_state::<M, MAX>(chain.tstate(), output) }?;
+        Ok((stack.frames.to_vec(), stack.truncated))
+    }
+
+    fn walks_partial_stacks<M: Memory>() {
+        let chain = Chain::new(&[Kind::Code; 5]);
+        let mut output = [Frame::default(); 8];
+        assert_eq!(
+            walk::<M, 8>(&chain, &mut output),
+            Ok((chain.frames(0..5), false))
+        );
+        assert_eq!(
+            walk::<M, 5>(&chain, &mut output),
+            Ok((chain.frames(0..5), false))
+        );
+        // The visit limit and a full output keep the innermost frames.
+        assert_eq!(
+            walk::<M, 3>(&chain, &mut output),
+            Ok((chain.frames(0..3), true))
+        );
+        assert_eq!(
+            walk::<M, 8>(&chain, &mut output[..2]),
+            Ok((chain.frames(0..2), true))
+        );
+        assert_eq!(walk::<M, 0>(&chain, &mut output), Ok((vec![], true)));
+        assert_eq!(walk::<M, 8>(&chain, &mut []), Ok((vec![], true)));
+        assert_eq!(
+            walk::<M, 8>(&Chain::new(&[]), &mut output),
+            Err(Error::EmptyStack)
+        );
+        // SAFETY: no thread state is read.
+        let none = unsafe { unwind_thread_state::<M, 8>(0, &mut output) };
+        assert_eq!(none, Err(Error::NoThreadState));
+        let mut chain = Chain::new(&[Kind::Code]);
+        chain.clear_current();
+        assert_eq!(walk::<M, 8>(&chain, &mut output), Err(Error::EmptyStack));
+    }
+
+    #[cfg(Py_3_12)]
+    fn skipped_frames_count_toward_the_visit_limit<M: Memory>() {
+        use Kind::{Code, Shim};
+        let chain = Chain::new(&[Shim, Code, Shim, Shim, Code, Shim]);
+        let mut output = [Frame::default(); 8];
+        assert_eq!(
+            walk::<M, 6>(&chain, &mut output),
+            Ok((chain.frames([1, 4]), false))
+        );
+        assert_eq!(
+            walk::<M, 4>(&chain, &mut output),
+            Ok((chain.frames([1]), true))
+        );
+        // A full output truncates only before another code frame.
+        assert_eq!(
+            walk::<M, 6>(&chain, &mut output[..2]),
+            Ok((chain.frames([1, 4]), false))
+        );
+        assert_eq!(
+            walk::<M, 6>(&chain, &mut output[..1]),
+            Ok((chain.frames([1]), true))
+        );
+        assert_eq!(
+            walk::<M, 6>(&Chain::new(&[Shim]), &mut output),
+            Err(Error::EmptyStack)
+        );
+    }
+
+    #[cfg(not(Py_3_12))]
+    fn skipped_frames_count_toward_the_visit_limit<M: Memory>() {
+        use Kind::{Code, Incomplete};
+        let mut chain = Chain::new(&[Incomplete, Code, Incomplete, Code]);
+        let mut output = [Frame::default(); 8];
+        assert_eq!(
+            walk::<M, 4>(&chain, &mut output),
+            Ok((chain.frames([1, 3]), false))
+        );
+        assert_eq!(
+            walk::<M, 3>(&chain, &mut output),
+            Ok((chain.frames([1]), true))
+        );
+        // A generator's frame is never incomplete.
+        set_byte(
+            chain.frame_mut(0),
+            layout::OWNER,
+            layout::FRAME_OWNED_BY_GENERATOR,
+        );
+        assert_eq!(
+            walk::<M, 4>(&chain, &mut output),
+            Ok((chain.frames([0, 1, 3]), false))
+        );
+    }
+
+    #[test]
+    fn direct_walks_partial_stacks() {
+        walks_partial_stacks::<Direct>();
+    }
+
+    #[test]
+    fn direct_skipped_frames_count_toward_the_visit_limit() {
+        skipped_frames_count_toward_the_visit_limit::<Direct>();
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn kindasafe_walks_partial_stacks() {
+        // SAFETY: tests preserve kindasafe's handlers and do not install other handlers.
+        unsafe { kindasafe_init::init() }.unwrap();
+        walks_partial_stacks::<Kindasafe>();
+        skipped_frames_count_toward_the_visit_limit::<Kindasafe>();
+    }
+
+    /// The signal handler keeps 3.11's incomplete frames, and fails a stack it truncates.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_signal_handler_keeps_incomplete_frames_and_fails_truncated_stacks() {
+        // SAFETY: tests preserve kindasafe's handlers and do not install other handlers.
+        unsafe { kindasafe_init::init() }.unwrap();
+        #[cfg(Py_3_12)]
+        let (kinds, kept) = ([Kind::Code; 3], 0..3);
+        #[cfg(not(Py_3_12))]
+        let (kinds, kept) = ([Kind::Incomplete, Kind::Code, Kind::Incomplete], 0..3);
+        let chain = Chain::new(&kinds);
+        let mut output = [Frame::default(); 3];
+        let expected = chain.frames(kept);
+        assert_eq!(
+            unwind_thread(chain.tstate(), &mut output, 1),
+            Ok(&expected[..])
+        );
+        assert_eq!(
+            unwind_thread(chain.tstate(), &mut output[..2], 1),
+            Err(Error::Truncated)
         );
     }
 }

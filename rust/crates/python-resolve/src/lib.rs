@@ -15,8 +15,8 @@ use std::{
 };
 
 use pyroscope_pprof::{InternedFrame, StringTable};
+pub use pyroscope_python_unwind::{Direct, Kindasafe, Memory};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
-pub use pyroscope_python_unwind::{Kindasafe, Memory};
 
 mod lines;
 mod strings;
@@ -84,14 +84,69 @@ pub struct Resolver<T: Types, M: Memory = Kindasafe> {
 
 impl<T: Types, M: Memory> Resolver<T, M> {
     pub fn new(lines: Lines) -> Self {
+        // An unchecked reader decodes strings in place and resolves frames one at a time.
+        let checked = |len| if M::CHECKED { len } else { 0 };
         Self {
             lines,
-            frames: Vec::with_capacity(MAX_FRAMES),
+            frames: Vec::with_capacity(checked(MAX_FRAMES)),
             // CPython may store every character as UCS4, even for mostly ASCII text.
-            string_bytes: vec![0; strings::MAX_STRING_BYTES],
+            string_bytes: vec![0; checked(strings::MAX_STRING_BYTES)],
             text: String::with_capacity(strings::MAX_STRING_BYTES),
             _types: PhantomData,
         }
+    }
+
+    /// The qualified name of the frame's code.
+    ///
+    /// # Safety
+    ///
+    /// `M`'s preconditions hold for the frame's code object and the objects it references,
+    /// while the result is used.
+    pub unsafe fn function_name(&mut self, frame: &Frame) -> Result<&str, Error> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            check_type::<M>(frame.code, T::code())?;
+            self.string(frame.code, layout::CO_QUALNAME)
+        }
+    }
+
+    /// The file name of the frame's code.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Resolver::function_name`].
+    pub unsafe fn file_name(&mut self, frame: &Frame) -> Result<&str, Error> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            check_type::<M>(frame.code, T::code())?;
+            self.string(frame.code, layout::CO_FILENAME)
+        }
+    }
+
+    /// The frame's line as [`Lines`] selects it, -1 for an instruction without one.
+    ///
+    /// # Safety
+    ///
+    /// `M`'s preconditions hold for the frame's code object and its line table.
+    pub unsafe fn line(&self, frame: &Frame) -> Result<i32, Error> {
+        // SAFETY: the caller's contract.
+        unsafe { lines::resolve::<T, M>(frame, self.lines) }
+    }
+
+    /// The text of the string at `offset` of the code object at `code`.
+    ///
+    /// # Safety
+    ///
+    /// `M`'s preconditions hold for the code object and the string, while the result is used.
+    #[inline(always)]
+    unsafe fn string(&mut self, code: usize, offset: usize) -> Result<&str, Error> {
+        // SAFETY (every read below): the caller's contract.
+        let address = unsafe { word::<M>(code, offset) }?;
+        if let Some(text) = unsafe { strings::in_place::<M>(address) }? {
+            return Ok(text);
+        }
+        unsafe { strings::read::<T, M>(address, &mut self.string_bytes, &mut self.text) }?;
+        Ok(&self.text)
     }
 }
 
@@ -153,13 +208,16 @@ impl<T: Types> Resolver<T, Kindasafe> {
 // The helpers below read through `M`: each one's safety contract is `M`'s preconditions for
 // the memory it reads. None forms a reference to the source.
 
+/// Checks that the object at `address` is not null and, for a checked reader, has the type
+/// `expected`. A live object has the type its referrer guarantees.
+///
 /// # Safety
 ///
 /// `M`'s preconditions hold for the object header at `address`.
 #[inline(always)]
 unsafe fn check_type<M: Memory>(address: usize, expected: usize) -> Result<(), Error> {
     // SAFETY: the caller's contract.
-    if address == 0 || unsafe { word::<M>(address, layout::OB_TYPE) }? != expected {
+    if address == 0 || (M::CHECKED && unsafe { word::<M>(address, layout::OB_TYPE) }? != expected) {
         return Err(Error::ObjectType(address));
     }
     Ok(())

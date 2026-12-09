@@ -13,7 +13,7 @@ pub(super) fn line_number<M: Memory>(
     let mut end = 0i32;
     while table.remaining != 0 {
         let header = table.next()?;
-        if header & 0x80 == 0 {
+        if M::CHECKED && header & 0x80 == 0 {
             return Err(Error::LineTable);
         }
         let code = (header >> 3) & 15;
@@ -46,10 +46,14 @@ pub(super) fn line_number<M: Memory>(
             15 => 0,
             _ => unreachable!(),
         };
-        line = line.checked_add(delta).ok_or(Error::LineTable)?;
-        end = end
-            .checked_add((i32::from(header & 7) + 1) * 2)
-            .ok_or(Error::LineTable)?;
+        let units = (i32::from(header & 7) + 1) * 2;
+        if M::CHECKED {
+            line = line.checked_add(delta).ok_or(Error::LineTable)?;
+            end = end.checked_add(units).ok_or(Error::LineTable)?;
+        } else {
+            line = line.wrapping_add(delta);
+            end = end.wrapping_add(units);
+        }
         if offset < end {
             return Ok(if code == 15 { -1 } else { line });
         }
@@ -60,7 +64,7 @@ pub(super) fn line_number<M: Memory>(
 #[inline(always)]
 fn payload<M: Memory>(table: &mut Table<M>) -> Result<u8, Error> {
     let byte = table.next()?;
-    if byte & 0x80 != 0 {
+    if M::CHECKED && byte & 0x80 != 0 {
         return Err(Error::LineTable);
     }
     Ok(byte)
@@ -72,7 +76,7 @@ fn varint<M: Memory>(table: &mut Table<M>) -> Result<u32, Error> {
     for shift in (0..32).step_by(6) {
         let byte = payload(table)?;
         let part = u32::from(byte & 63);
-        if part > u32::MAX >> shift {
+        if M::CHECKED && part > u32::MAX >> shift {
             return Err(Error::LineTable);
         }
         value |= part << shift;
@@ -83,17 +87,29 @@ fn varint<M: Memory>(table: &mut Table<M>) -> Result<u32, Error> {
     Err(Error::LineTable)
 }
 
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 mod tests {
+    use super::super::tests::direct_table;
     use super::*;
 
+    /// Decodes with both readers, which must agree on a well-formed table.
     fn decode(table: &[u8], first: i32, offset: i32) -> Result<i32, Error> {
-        super::super::super::tests::recovery();
-        line_number(
-            super::super::tests::kindasafe_table(table.as_ptr() as usize, table.len())?,
-            first,
-            offset,
-        )
+        let direct = line_number(direct_table(table), first, offset);
+        #[cfg(not(miri))]
+        {
+            super::super::super::tests::recovery();
+            let checked = line_number(
+                super::super::tests::kindasafe_table(table.as_ptr() as usize, table.len())?,
+                first,
+                offset,
+            );
+            if let Ok(line) = checked {
+                assert_eq!(direct.unwrap(), line, "{table:?} {first} {offset}");
+            }
+            checked
+        }
+        #[cfg(miri)]
+        direct
     }
 
     #[test]
@@ -129,6 +145,7 @@ mod tests {
         assert_eq!(decode(&table, 10, 30).unwrap(), -1);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn malformed_locations_fail_without_panics_or_unbounded_varints() {
         for table in [

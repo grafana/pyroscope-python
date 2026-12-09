@@ -8,10 +8,8 @@ fn frame_ids(frames: &[InternedFrame]) -> Vec<(u32, u32, i32)> {
         .collect()
 }
 
-#[cfg(not(miri))]
 pub(super) struct TestTypes;
 
-#[cfg(not(miri))]
 impl Types for TestTypes {
     fn code() -> usize {
         1
@@ -26,12 +24,10 @@ impl Types for TestTypes {
     }
 }
 
-#[cfg(not(miri))]
 pub(super) fn put_word(bytes: &mut [u8], offset: usize, value: usize) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
 }
 
-#[cfg(not(miri))]
 pub(super) fn string_object(value: &[u8], kind: usize, ascii: bool) -> Vec<u8> {
     let header = if ascii {
         layout::ASCII_SIZE
@@ -359,4 +355,118 @@ fn line_failures_preserve_frames_and_only_increment_the_private_counter() {
             "{failure}"
         );
     }
+}
+
+/// A code object named `outer.inner` in `source.py`, first line 20, whose line table maps
+/// its first code unit to line 21 and its second to no line.
+struct Code {
+    code: Vec<u8>,
+    _name: Vec<u8>,
+    _filename: Vec<u8>,
+    _table: Vec<u8>,
+}
+
+impl Code {
+    fn new() -> Self {
+        let name = string_object(b"outer.inner", 1, true);
+        let filename = string_object(b"source_\xe9.py", 1, false);
+        let table = [0xe8, 0x02, 0xf8]; // line delta +1; no location
+        let mut bytes = vec![0; layout::BYTES_DATA + table.len()];
+        put_word(&mut bytes, layout::OB_TYPE, TestTypes::bytes());
+        put_word(&mut bytes, layout::BYTES_SIZE, table.len());
+        bytes[layout::BYTES_DATA..].copy_from_slice(&table);
+        let mut code = vec![0; layout::CO_LINETABLE + 8];
+        put_word(&mut code, layout::OB_TYPE, TestTypes::code());
+        put_word(&mut code, layout::CO_QUALNAME, name.as_ptr() as usize);
+        put_word(&mut code, layout::CO_FILENAME, filename.as_ptr() as usize);
+        put_word(&mut code, layout::CO_LINETABLE, bytes.as_ptr() as usize);
+        code[layout::CO_FIRSTLINENO..layout::CO_FIRSTLINENO + 4]
+            .copy_from_slice(&20i32.to_ne_bytes());
+        Self {
+            code,
+            _name: name,
+            _filename: filename,
+            _table: bytes,
+        }
+    }
+
+    fn frame(&self, byte_offset: usize) -> Frame {
+        recorded_frame(self.code.as_ptr() as usize, byte_offset)
+    }
+}
+
+/// Resolves the frame's name, file name and line.
+///
+/// # Safety
+///
+/// `M`'s preconditions hold for the frame's code object and what it references.
+unsafe fn resolve_frame<M: Memory>(
+    resolver: &mut Resolver<TestTypes, M>,
+    frame: &Frame,
+) -> Result<(String, String, i32), Error> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        Ok((
+            resolver.function_name(frame)?.to_owned(),
+            resolver.file_name(frame)?.to_owned(),
+            resolver.line(frame)?,
+        ))
+    }
+}
+
+fn resolves_single_frames<M: Memory>() {
+    let mut code = Code::new();
+    let mut resolver = Resolver::<TestTypes, M>::new(Lines::LastInstruction);
+    let expected = |line| ("outer.inner".to_owned(), "source_é.py".to_owned(), line);
+    // SAFETY (every resolution below): the code object and what it references are live
+    // locals; kindasafe recovery is initialized for a checked reader.
+    for (offset, line) in [(0, 21), (2, -1), (4, -1)] {
+        let frame = code.frame(offset);
+        assert_eq!(
+            unsafe { resolve_frame(&mut resolver, &frame) }.unwrap(),
+            expected(line)
+        );
+    }
+    let mut before = code.frame(0);
+    before.instr -= 2;
+    assert_eq!(
+        unsafe { resolve_frame(&mut resolver, &before) }.unwrap(),
+        expected(20)
+    );
+    for (mode, line) in [(Lines::First, 20), (Lines::NoLine, 0)] {
+        let resolver = Resolver::<TestTypes, M>::new(mode);
+        assert_eq!(unsafe { resolver.line(&code.frame(0)) }.unwrap(), line);
+    }
+
+    // Another type where a code object should be: only a checked reader looks.
+    put_word(&mut code.code, layout::OB_TYPE, 999);
+    let frame = code.frame(0);
+    let result = unsafe { resolve_frame(&mut resolver, &frame) };
+    if M::CHECKED {
+        assert!(matches!(result, Err(Error::ObjectType(_))), "{result:?}");
+    } else {
+        assert_eq!(result.unwrap(), expected(21));
+    }
+    put_word(&mut code.code, layout::OB_TYPE, TestTypes::code());
+    put_word(&mut code.code, layout::CO_QUALNAME, 0);
+    assert!(matches!(
+        unsafe { resolver.function_name(&frame) },
+        Err(Error::ObjectType(0))
+    ));
+    assert!(matches!(
+        unsafe { resolver.function_name(&Frame { code: 0, instr: 0 }) },
+        Err(Error::ObjectType(0))
+    ));
+}
+
+#[test]
+fn resolves_single_frames_with_plain_loads() {
+    resolves_single_frames::<Direct>();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn resolves_single_frames_with_kindasafe() {
+    recovery();
+    resolves_single_frames::<Kindasafe>();
 }
