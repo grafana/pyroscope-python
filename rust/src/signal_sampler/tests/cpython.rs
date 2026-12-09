@@ -1,5 +1,5 @@
 use pyo3::{exceptions::PyAssertionError, prelude::*, types::PyModule, wrap_pyfunction};
-use pyroscope_pprof::{StringTable, ffi::FFIFrame};
+use pyroscope_pprof::{InternedFrame, StringTable};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 use pyroscope_python_thread_state as thread_state;
 use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
@@ -71,7 +71,7 @@ fn assert_stack(expected: Vec<ExpectedFrame>, count: usize) -> PyResult<usize> {
 }
 
 fn assert_profile_weight(
-    frames: &[FFIFrame],
+    frames: &[InternedFrame],
     strings: StringTable,
     expected: &[(String, String, i32)],
     count: usize,

@@ -14,10 +14,14 @@
 #endif
 
 #if PY_VERSION_HEX >= 0x030e0000
+#include <internal/pycore_interp_structs.h>
 #include <internal/pycore_interpframe_structs.h>
 #include <internal/pycore_stackref.h>
 #else
 #include <internal/pycore_frame.h>
+#endif
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030e0000
+#include <internal/pycore_interp.h>
 #endif
 
 static FILE *out;
@@ -60,6 +64,12 @@ static void write_layouts(void) {
     print_usize("THREAD_FRAME", offsetof(PyThreadState, current_frame));
 #endif
     print_usize("THREAD_ID", offsetof(PyThreadState, thread_id));
+#if PY_VERSION_HEX >= 0x030c0000
+    // The memory profiler's allocator hooks compare the GIL of the calling thread's interpreter
+    // (PEP 684: its own, or the main interpreter's) with the profiled one. 3.11 has one GIL.
+    print_usize("THREAD_INTERP", offsetof(PyThreadState, interp));
+    print_usize("INTERP_CEVAL_GIL", offsetof(PyInterpreterState, ceval.gil));
+#endif
 #if PY_VERSION_HEX < 0x030d0000
     print_usize("EXECUTABLE", offsetof(_PyInterpreterFrame, f_code));
 #else
@@ -74,9 +84,10 @@ static void write_layouts(void) {
 #else
     print_usize("INSTR", offsetof(_PyInterpreterFrame, instr_ptr));
 #endif
+    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
+    fprintf(out, "pub const FRAME_OWNED_BY_GENERATOR: u8 = %d;\n", FRAME_OWNED_BY_GENERATOR);
     // 3.11 has no frames owned by the C stack: its entry frames are Python frames.
 #if PY_VERSION_HEX >= 0x030c0000
-    print_usize("OWNER", offsetof(_PyInterpreterFrame, owner));
 #if PY_VERSION_HEX < 0x030f0000
     fprintf(out, "pub const FRAME_OWNED_BY_CSTACK: u8 = %d;\n", FRAME_OWNED_BY_CSTACK);
 #endif
@@ -89,6 +100,11 @@ static void write_layouts(void) {
     print_usize("CO_FIRSTLINENO", offsetof(PyCodeObject, co_firstlineno));
     print_usize("CO_LINETABLE", offsetof(PyCodeObject, co_linetable));
     print_usize("CO_CODE_ADAPTIVE", offsetof(PyCodeObject, co_code_adaptive));
+    print_usize("CODEUNIT_SIZE", sizeof(_Py_CODEUNIT));
+#if PY_VERSION_HEX < 0x030c0000
+    // Only 3.11's _PyFrame_IsIncomplete is replicated; later versions check the frame owner.
+    print_usize("CO_FIRSTTRACEABLE", offsetof(PyCodeObject, _co_firsttraceable));
+#endif
     print_usize("UNICODE_LENGTH", offsetof(PyASCIIObject, length));
     print_usize("UNICODE_STATE", offsetof(PyASCIIObject, state));
     print_usize("ASCII_SIZE", sizeof(PyASCIIObject));

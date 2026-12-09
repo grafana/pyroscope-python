@@ -9,7 +9,7 @@ use criterion::{Criterion, Throughput};
 use pyo3::prelude::*;
 use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
 
-use pyroscope_pprof::{StringTable, ffi::FFIFrame};
+use pyroscope_pprof::{InternedFrame, StringTable};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 
 #[path = "support/profiling.rs"]
@@ -89,7 +89,7 @@ impl Benchmarks {
 fn validate_stack(
     expected: &[String],
     python_stack: &[(String, String, i32)],
-    resolved: &[FFIFrame],
+    resolved: &[InternedFrame],
     strings: &StringTable,
 ) {
     let mut table = Vec::new();

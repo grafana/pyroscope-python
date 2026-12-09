@@ -15,7 +15,6 @@ RUN apk add --no-cache gcc musl-dev make perl linux-headers
 RUN manylinux-install-clang -v v22.1.8.1
 
 ENV CC=clang
-ENV CXX=clang++
 
 # Build OpenSSL from source
 RUN curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
@@ -54,7 +53,6 @@ ADD --chown=builder:builder pyproject.toml \
 
 ADD --chown=builder:builder rust/ rust/
 ADD --chown=builder:builder python/ python/
-ADD --chown=builder:builder dd-trace-py/ dd-trace-py/
 ADD --chown=builder:builder kindasafe/ kindasafe/
 ADD --chown=builder:builder py-spy/ py-spy/
 ADD --chown=builder:builder docker/wheels.sh wheels.sh

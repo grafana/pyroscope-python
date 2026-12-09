@@ -40,7 +40,6 @@ RUN --mount=type=bind,from=manylinux,source=/opt/clang,target=/opt/clang \
 FROM manylinux AS builder
 
 ENV CC=clang
-ENV CXX=clang++
 
 COPY --from=openssl /usr/local/openssl /usr/local/openssl
 ENV OPENSSL_DIR=/usr/local/openssl
@@ -68,7 +67,6 @@ ADD --chown=builder:builder pyproject.toml \
 
 ADD --chown=builder:builder rust/ rust/
 ADD --chown=builder:builder python/ python/
-ADD --chown=builder:builder dd-trace-py/ dd-trace-py/
 ADD --chown=builder:builder kindasafe/ kindasafe/
 ADD --chown=builder:builder py-spy/ py-spy/
 ADD --chown=builder:builder docker/wheels.sh wheels.sh
