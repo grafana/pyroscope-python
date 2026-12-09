@@ -19,6 +19,4 @@ as a local path dependency; its version is pinned by the parent repository.
 
 ## License
 
-Apache-2.0. The memory profiler (`rust/src/memory/`) is derived from Datadog's
-dd-trace-py, licensed under Apache-2.0 or BSD-3-Clause; see its `NOTICE` and
-license files there.
+Apache-2.0

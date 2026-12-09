@@ -1,6 +1,7 @@
+// Derived from Datadog's dd-trace-py memory profiler (Copyright 2016-Present Datadog, Inc.), used under the Apache License 2.0.
+
 //! The memory profiler: allocator hooks, a heap tracker, and the memory
-//! profile they export to. Derived from dd-trace-py's memory profiler, see
-//! `README.md`.
+//! profile they export to.
 
 mod alloc;
 #[cfg(all(test, not(miri)))]

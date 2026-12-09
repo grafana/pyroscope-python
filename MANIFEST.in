@@ -3,11 +3,6 @@ include rust/Cargo.lock
 include rust/build.rs
 recursive-include rust/crates/ Cargo.toml build.rs *.rs *.c
 recursive-include rust/src/ *.rs
-include rust/src/memory/README.md
-include rust/src/memory/LICENSE
-include rust/src/memory/LICENSE.Apache
-include rust/src/memory/LICENSE.BSD3
-include rust/src/memory/NOTICE
 include kindasafe/Cargo.toml
 include kindasafe/Cargo.lock
 include kindasafe/LICENSE
