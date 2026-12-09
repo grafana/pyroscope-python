@@ -265,19 +265,9 @@ impl<K: ProfileKind> PProfBuilder<K> {
         time_range: &TimeRange,
     ) -> Option<Profile> {
         let mut profile = self.take_window(time_range)?;
-        let mut own = StringTable::new();
-        remap_string_ids(&mut profile, |id| {
-            if id == 0 {
-                return 0;
-            }
-            // An ID that `shared` never handed out is not expected. Like a
-            // failed interning, it becomes the empty string.
-            let s = u32::try_from(id)
-                .ok()
-                .and_then(|index| shared.get(&StringID { index }))
-                .unwrap_or("");
-            own.add(s).pprof()
-        });
+        let mut remapper = StringRemapper::new(shared);
+        remapper.remap_profile(&mut profile);
+        let mut own = remapper.into_strings();
         K::set_profile_type(&mut profile, &mut own, period);
         profile.string_table = own.into_pprof_table();
         Some(profile)
@@ -376,37 +366,74 @@ impl PProfBuilder<PySpyProfile> {
     }
 }
 
-/// Replace every string ID in `profile` with `remap(id)`. The string table
-/// itself is left alone.
-fn remap_string_ids(profile: &mut Profile, mut remap: impl FnMut(i64) -> i64) {
-    let mut value_type = |v: &mut ValueType| {
-        v.r#type = remap(v.r#type);
-        v.unit = remap(v.unit);
-    };
-    profile.sample_type.iter_mut().for_each(&mut value_type);
-    if let Some(period_type) = &mut profile.period_type {
-        value_type(period_type);
+/// Moves a profile from the string IDs of a shared table to those of a table
+/// of its own, which receives only the strings the profile references.
+struct StringRemapper<'a> {
+    shared: &'a StringTable,
+    own: StringTable,
+}
+
+impl<'a> StringRemapper<'a> {
+    fn new(shared: &'a StringTable) -> Self {
+        Self {
+            shared,
+            own: StringTable::new(),
+        }
     }
-    for label in profile.sample.iter_mut().flat_map(|s| &mut s.label) {
-        label.key = remap(label.key);
-        label.str = remap(label.str);
-        label.num_unit = remap(label.num_unit);
+
+    /// Rewrite every string ID in `profile`. Its string table is left alone.
+    fn remap_profile(&mut self, profile: &mut Profile) {
+        for sample_type in &mut profile.sample_type {
+            self.remap_value_type(sample_type);
+        }
+        if let Some(period_type) = &mut profile.period_type {
+            self.remap_value_type(period_type);
+        }
+        for label in profile.sample.iter_mut().flat_map(|s| &mut s.label) {
+            label.key = self.remap(label.key);
+            label.str = self.remap(label.str);
+            label.num_unit = self.remap(label.num_unit);
+        }
+        for mapping in &mut profile.mapping {
+            mapping.filename = self.remap(mapping.filename);
+            mapping.build_id = self.remap(mapping.build_id);
+        }
+        for function in &mut profile.function {
+            function.name = self.remap(function.name);
+            function.system_name = self.remap(function.system_name);
+            function.filename = self.remap(function.filename);
+        }
+        profile.drop_frames = self.remap(profile.drop_frames);
+        profile.keep_frames = self.remap(profile.keep_frames);
+        for comment in &mut profile.comment {
+            *comment = self.remap(*comment);
+        }
+        profile.default_sample_type = self.remap(profile.default_sample_type);
     }
-    for mapping in &mut profile.mapping {
-        mapping.filename = remap(mapping.filename);
-        mapping.build_id = remap(mapping.build_id);
+
+    fn remap_value_type(&mut self, value_type: &mut ValueType) {
+        value_type.r#type = self.remap(value_type.r#type);
+        value_type.unit = self.remap(value_type.unit);
     }
-    for function in &mut profile.function {
-        function.name = remap(function.name);
-        function.system_name = remap(function.system_name);
-        function.filename = remap(function.filename);
+
+    /// The own table's ID for the string with the shared table's ID `id`.
+    fn remap(&mut self, id: i64) -> i64 {
+        if id == 0 {
+            return 0;
+        }
+        // An ID that the shared table never handed out is not expected. Like
+        // a failed interning, it becomes the empty string.
+        let s = u32::try_from(id)
+            .ok()
+            .and_then(|index| self.shared.get(&StringID { index }))
+            .unwrap_or("");
+        self.own.add(s).pprof()
     }
-    profile.drop_frames = remap(profile.drop_frames);
-    profile.keep_frames = remap(profile.keep_frames);
-    for comment in &mut profile.comment {
-        *comment = remap(*comment);
+
+    /// The own table, holding the strings of every ID remapped so far.
+    fn into_strings(self) -> StringTable {
+        self.own
     }
-    profile.default_sample_type = remap(profile.default_sample_type);
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Debug)]

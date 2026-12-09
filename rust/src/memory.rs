@@ -129,9 +129,6 @@ mod implementation {
             let st = crate::encode::interner::string_table().lock();
             let pb = PROFILE_BUILDER.mutex().lock();
             match (st, pb) {
-                // The shared table keeps every string interned since the
-                // profiler started, and live heap samples keep its IDs across
-                // uploads. Upload only the strings this profile references.
                 (Ok(st), Ok(mut pb)) => {
                     pb.take_compacted_profile_and_reset(&st, heap_sample_size, time_range)
                 }
