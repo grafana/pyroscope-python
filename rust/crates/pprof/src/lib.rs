@@ -238,8 +238,6 @@ impl<K: ProfileKind> PProfBuilder<K> {
         self.ffi_locations_scratch.clear();
     }
 
-    /// Take the window's profile and reset the builder. The profile gets a copy
-    /// of all of `st`, so `st` should hold only this window's strings.
     pub fn take_profile_and_reset(
         &mut self,
         st: &StringTable,
@@ -250,14 +248,6 @@ impl<K: ProfileKind> PProfBuilder<K> {
         Some(profile)
     }
 
-    /// Take the window's profile and reset the builder. The profile gets a
-    /// string table of its own with only the strings it references, and its
-    /// profile type is interned there.
-    ///
-    /// `shared` is the table that the builder's string IDs index. It is only
-    /// read, so IDs that outlive the window stay valid: live heap samples keep
-    /// theirs across uploads. The cost is in the referenced strings, not in
-    /// the size of `shared`.
     pub fn take_compacted_profile_and_reset(
         &mut self,
         shared: &StringTable,
@@ -273,7 +263,6 @@ impl<K: ProfileKind> PProfBuilder<K> {
         Some(profile)
     }
 
-    /// The window's profile without a string table, or `None` without samples.
     fn take_window(&mut self, time_range: &TimeRange) -> Option<Profile> {
         self.flush_ffi_samples();
         if self.profile.sample.is_empty() {
@@ -366,8 +355,6 @@ impl PProfBuilder<PySpyProfile> {
     }
 }
 
-/// Moves a profile from the string IDs of a shared table to those of a table
-/// of its own, which receives only the strings the profile references.
 struct StringRemapper<'a> {
     shared: &'a StringTable,
     own: StringTable,
@@ -381,7 +368,6 @@ impl<'a> StringRemapper<'a> {
         }
     }
 
-    /// Rewrite every string ID in `profile`. Its string table is left alone.
     fn remap_profile(&mut self, profile: &mut Profile) {
         for sample_type in &mut profile.sample_type {
             self.remap_value_type(sample_type);
@@ -416,13 +402,10 @@ impl<'a> StringRemapper<'a> {
         value_type.unit = self.remap(value_type.unit);
     }
 
-    /// The own table's ID for the string with the shared table's ID `id`.
     fn remap(&mut self, id: i64) -> i64 {
         if id == 0 {
             return 0;
         }
-        // An ID that the shared table never handed out is not expected. Like
-        // a failed interning, it becomes the empty string.
         let s = u32::try_from(id)
             .ok()
             .and_then(|index| self.shared.get(&StringID { index }))
@@ -430,7 +413,6 @@ impl<'a> StringRemapper<'a> {
         self.own.add(s).pprof()
     }
 
-    /// The own table, holding the strings of every ID remapped so far.
     fn into_strings(self) -> StringTable {
         self.own
     }
@@ -465,13 +447,8 @@ impl From<&StringID> for FFIInternedString {
     }
 }
 
-/// Interned strings with dense IDs: ID `n` is index `n` of the pprof string
-/// table made from this table, and `get` finds the string of an ID by index,
-/// not by a search. ID 0 is always the empty string.
 pub struct StringTable {
-    /// `strings[id]` is the string with ID `id`.
     strings: Vec<Box<str>>,
-    /// The IDs, hashed by their strings.
     ids: HashTable<u32>,
     hasher: DefaultHashBuilder,
 }
@@ -501,7 +478,6 @@ impl StringTable {
         self.add("");
     }
 
-    /// Make room for `additional` more strings.
     pub fn reserve(&mut self, additional: usize) {
         let Self {
             strings,
@@ -512,8 +488,7 @@ impl StringTable {
         ids.reserve(additional, |&id| hasher.hash_one(&*strings[id as usize]));
     }
 
-    /// The number of strings, the empty one included.
-    #[allow(clippy::len_without_is_empty)] // Never empty: it always holds "".
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.strings.len()
     }
@@ -543,8 +518,6 @@ impl StringTable {
         }
     }
 
-    /// The string with ID `id`, or `None` for an ID that this table has not
-    /// handed out since it was created or last cleared.
     pub fn get(&self, id: &StringID) -> Option<&str> {
         self.strings.get(id.index as usize).map(|s| &**s)
     }
@@ -621,21 +594,17 @@ mod tests {
         TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap()
     }
 
-    /// The profile as uploaded: encoded, then decoded again.
     fn uploaded(profile: Profile) -> (Profile, usize) {
         let bytes = profile.encode_to_vec();
         (Profile::decode(bytes.as_slice()).unwrap(), bytes.len())
     }
 
-    /// A sample's (function, filename, line) frames from root to leaf, its
-    /// values and its (key, value) labels.
     type DecodedSample<'a> = (
         Vec<(&'a str, &'a str, i64)>,
         Vec<i64>,
         Vec<(&'a str, &'a str)>,
     );
 
-    /// Every sample, decoded and sorted.
     fn samples(profile: &Profile) -> Vec<DecodedSample<'_>> {
         let string = |id: i64| profile.string_table[id as usize].as_str();
         let mut samples: Vec<_> = profile
@@ -853,8 +822,6 @@ mod tests {
 
     #[test]
     fn compacted_profile_holds_only_the_referenced_strings() {
-        // The shared table also holds strings no sample references, like the
-        // names of functions whose allocations were freed long ago.
         let mut shared = StringTable::new();
         for i in 0..100 {
             shared.add(&format!("unreferenced_{i}"));
@@ -867,7 +834,6 @@ mod tests {
         let shared_len = shared.len();
 
         let mut builder = PProfBuilder::<MemoryProfile>::new();
-        // Leaf to root, as the memory profiler pushes them.
         let work_stack = [frame(work, lib, 20), frame(main, app, 10)];
         let alloc_stack = [frame(alloc, lib, 30), frame(main, app, 10)];
         builder.add_ffi_sample(&work_stack, &values(300, 3, 100, 1));
@@ -905,8 +871,6 @@ mod tests {
             "{profile:#?}"
         );
         assert_eq!(profile.duration_nanos, 10_000_000_000);
-        // Function strings in the order the functions were first seen, then
-        // the profile type. Each string once, nothing unreferenced.
         assert_eq!(
             profile.string_table,
             [
@@ -931,9 +895,6 @@ mod tests {
 
     #[test]
     fn compacted_profile_size_does_not_grow_with_the_shared_table() {
-        // The memory profiler re-exports a live heap sample in every upload
-        // window with the IDs it got at allocation time, while new modules
-        // keep adding strings to the shared table.
         let mut shared = StringTable::new();
         let main = shared.add("main").index;
         let work = shared.add("work").index;
@@ -976,8 +937,6 @@ mod tests {
         let mut shared = StringTable::new();
         shared.add("unreferenced");
         let mut builder = PProfBuilder::<PySpyProfile>::new();
-        // The py-spy builder scales sample values by the period, so its type
-        // is set before the samples, in the shared table.
         builder.set_profile_type(&mut shared, 100);
         builder.add_stacktrace(
             &mut shared,
@@ -1051,10 +1010,11 @@ mod tests {
 
     #[test]
     fn compacted_take_leaves_the_shared_table_intact() {
-        // The shared table must survive every upload window: indices handed
-        // out to C++ in one window still have to resolve in the next, because
-        // live tracebacks keep holding them. dump_pprof is feature-gated and
-        // needs Python attached, so the property is tested directly here.
+        // The master table is shared by every profiler and must survive every
+        // upload window: indices handed out to C++ in one window still have to
+        // resolve in the next, because live tracebacks keep holding them.
+        // dump_pprof is feature-gated and needs Python attached, so the
+        // property is tested directly here.
         let mut builder = PProfBuilder::<MemoryProfile>::new();
         let mut shared = StringTable::new();
         let kept = shared.add("some.module:some_function");
@@ -1071,7 +1031,6 @@ mod tests {
             "the builder is reset"
         );
 
-        // The profile type goes to the profile's own table, not to this one.
         assert_eq!(shared.len(), len_before);
         assert_eq!(shared.add("some.module:some_function"), kept);
     }

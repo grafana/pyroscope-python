@@ -5,9 +5,7 @@ use std::sync::Mutex;
 
 static STRING_TABLE: LeakableMutex<StringTable> = LeakableMutex::new();
 
-/// The shared table, for the dump paths that resolve its IDs. A dump copies
-/// only the strings its profile references; the table itself grows until
-/// `clear()`, because live heap samples keep their IDs across uploads.
+/// The shared table, for the dump paths that have to materialize it.
 ///
 /// LOCK ORDER: acquire this before any profile-builder lock (such as the one
 /// in `crate::memory`), never the reverse. `dump_pprof` needs both at once;
