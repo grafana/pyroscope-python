@@ -1705,7 +1705,6 @@ dependencies = [
  "pyroscope-python-resolve",
  "pyroscope-python-thread-state",
  "pyroscope-python-unwind",
- "pyroscope-ringbuffer",
  "pyroscope-signal-timer",
  "thiserror",
  "ureq",

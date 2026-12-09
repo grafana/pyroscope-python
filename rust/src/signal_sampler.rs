@@ -4,20 +4,21 @@
 //! ring buffer. A normal thread drains it and resolves names, tolerating code objects that were
 //! freed in the meantime. A tick interrupts one running thread, so only threads on the CPU are
 //! sampled.
+//!
+//! Each session allocates its own buffer. Frames keep their instruction only for
+//! [`Lines::LastInstruction`], which needs it: one word per frame instead of two otherwise.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::encode::pprof::{StringTable, ffi::FFIFrame};
-use ringbuffer::PopError;
 use timer::Timer;
 use timer::{Mode, SignalHandler};
-use unwind::{Frame, MAX_FRAMES, SampleMetadata};
+use unwind::{Frame, FrameFormat, MAX_FRAMES, PopError, Recorder, RecorderError, SampleMetadata};
 
 use pyo3::Python;
 use pyroscope_python_thread_state as thread_state;
 use pyroscope_python_unwind as unwind;
-use pyroscope_ringbuffer as ringbuffer;
 use pyroscope_signal_timer as timer;
 
 use pyroscope_python_resolve as resolve;
@@ -58,11 +59,44 @@ pub struct Config {
     pub sampling_rate: u32,
     pub signal_timer: SignalTimer,
     pub lines: Lines,
+    /// Bytes for recorded stacks, rounded down to a power of two. `None` picks
+    /// [`default_buffer_size`].
+    pub buffer_size: Option<usize>,
 }
 
 pub type Error = String;
 
 const MAX_DRAIN_STACKS: usize = 64;
+
+const WORD: usize = size_of::<u64>();
+
+/// The default buffer has this many words for each word a recorded frame takes.
+const DEFAULT_BUFFER_FRAMES: usize = 1 << 16;
+
+fn frame_format(lines: Lines) -> FrameFormat {
+    match lines {
+        Lines::LastInstruction => FrameFormat::CodeAndInstruction,
+        Lines::First | Lines::NoLine => FrameFormat::Code,
+    }
+}
+
+/// 1 MiB for [`Lines::LastInstruction`], 512 KiB otherwise. Either holds about 2100 stacks of
+/// 30 frames.
+pub fn default_buffer_size(lines: Lines) -> usize {
+    DEFAULT_BUFFER_FRAMES * frame_format(lines).words() * WORD
+}
+
+/// The capacity in words of a buffer of `bytes`, rounded down to a power of two.
+fn buffer_capacity(bytes: usize) -> Result<usize, Error> {
+    let words = bytes / WORD;
+    if words < unwind::MIN_CAPACITY {
+        return Err(format!(
+            "the signal buffer size must be at least {} bytes, found {bytes}",
+            unwind::MIN_CAPACITY * WORD
+        ));
+    }
+    Ok(1 << words.ilog2())
+}
 
 #[cfg(test)]
 pub(super) static METRICS_LOCK: Mutex<()> = Mutex::new(());
@@ -92,6 +126,8 @@ pub struct SignalHandlerSession {
     timer: SharedTimer,
     // Dropped after the timer, see the `Drop` impl.
     _handler: SignalHandler,
+    // Dropped after the handler is removed, so that only handlers already running can hold it.
+    recorder: Recorder,
     buf: Vec<Frame>,
     resolver: resolve::Resolver<resolve::PYO3Types>,
 }
@@ -102,6 +138,12 @@ impl SignalHandlerSession {
         if config.sampling_rate == 0 {
             return Err("the sampling rate must be greater than zero".to_string());
         }
+        let format = frame_format(config.lines);
+        let capacity = buffer_capacity(
+            config
+                .buffer_size
+                .unwrap_or_else(|| default_buffer_size(config.lines)),
+        )?;
         // SAFETY: kindasafe serializes and caches initialization, including failures.
         // SDK users must coordinate other SIGSEGV/SIGBUS users during installation,
         // preserve the installed handlers across profiler restarts, and keep chained
@@ -112,12 +154,20 @@ impl SignalHandlerSession {
         unsafe { thread_state::init(py) }
             .map_err(|error| format!("failed to locate the Python thread state: {error:?}"))?;
         let resolver = resolve::Resolver::new(config.lines);
-
-        // Discard what a previous session left behind.
-        let mut buf = vec![Frame::default(); MAX_FRAMES];
-        if let Some(mut consumer) = unwind::consumer() {
-            while consumer.pop_slice(&mut buf).is_ok() {}
-        }
+        let buf = vec![Frame::default(); MAX_FRAMES];
+        // Locals drop in reverse order: on an error below, the handler is removed first.
+        let recorder = Recorder::install(capacity, format).map_err(|error| match error {
+            RecorderError::AlreadyInstalled => {
+                "another session holds the signal buffer".to_string()
+            }
+            RecorderError::Capacity => {
+                format!("invalid signal buffer capacity of {capacity} words")
+            }
+            RecorderError::Alloc => format!(
+                "failed to allocate {} bytes for the signal buffer",
+                capacity * WORD
+            ),
+        })?;
 
         let signal_handler = SignalHandler::install(Timer::SIGNAL, signal_handler)
             .map_err(|e| format!("failed to install the signal handler: {e}"))?;
@@ -136,6 +186,7 @@ impl SignalHandlerSession {
         Ok(SignalHandlerSession {
             timer: Arc::new(Mutex::new(Some(timer))),
             _handler: signal_handler,
+            recorder,
             buf,
             resolver,
         })
@@ -148,11 +199,9 @@ impl SignalHandlerSession {
     /// Resolves a bounded batch of recorded stacks, each innermost frame first.
     /// Returning even while producers are busy lets the sampling thread upload and stop.
     pub fn drain(&mut self, strings: &mut StringTable, mut sample: impl FnMut(&[FFIFrame], usize)) {
-        let Some(mut consumer) = unwind::consumer() else {
-            return;
-        };
+        let mut consumer = self.recorder.consumer();
         for _ in 0..MAX_DRAIN_STACKS {
-            let (n, metadata) = match consumer.pop_slice(&mut self.buf) {
+            let (n, metadata) = match consumer.pop(&mut self.buf) {
                 Ok(record) => record,
                 Err(PopError::Empty) => break,
                 Err(PopError::TooSmall { .. }) => unreachable!("buffer fits MAX_FRAMES"),
@@ -222,6 +271,46 @@ mod tests {
                 ))
             };
             assert_eq!(check_version(version), expected);
+        }
+    }
+
+    #[test]
+    fn only_the_last_instruction_line_records_instructions() {
+        for (lines, format, size) in [
+            (
+                Lines::LastInstruction,
+                FrameFormat::CodeAndInstruction,
+                1 << 20,
+            ),
+            (Lines::First, FrameFormat::Code, 1 << 19),
+            (Lines::NoLine, FrameFormat::Code, 1 << 19),
+        ] {
+            assert_eq!(frame_format(lines), format);
+            assert_eq!(default_buffer_size(lines), size);
+            assert_eq!(buffer_capacity(size), Ok(size / 8));
+        }
+    }
+
+    #[test]
+    fn buffer_size_rounds_down_to_a_power_of_two_of_words() {
+        let min = unwind::MIN_CAPACITY * 8;
+        for (bytes, words) in [
+            (min, min / 8),
+            (min + 7, min / 8),
+            (2 * min - 1, min / 8),
+            (2 * min, min / 4),
+            (1_000_000, 1 << 16),
+            (usize::MAX, 1 << (usize::BITS - 4)),
+        ] {
+            assert_eq!(buffer_capacity(bytes), Ok(words), "{bytes}");
+        }
+        for bytes in [0, 8, min - 1] {
+            assert_eq!(
+                buffer_capacity(bytes),
+                Err(format!(
+                    "the signal buffer size must be at least {min} bytes, found {bytes}"
+                ))
+            );
         }
     }
 }
