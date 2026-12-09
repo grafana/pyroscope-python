@@ -90,7 +90,6 @@ use pyo3::prelude::*;
 
 use super::gil_cell::GilCell;
 use super::heap::{self, MAX_HEAP_SAMPLE_SIZE};
-use super::reentrant;
 use super::traceback::TRACEBACK_MAX_NFRAME;
 
 /// The state of one hooked domain.
@@ -535,16 +534,12 @@ fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
         return;
     }
 
-    // Assert builds abort on a free from inside the malloc hook. Other builds
-    // untrack it all the same: skipping would leave a stale entry.
-    if cfg!(memalloc_assert_on_reentry) && reentrant::memalloc_on_thread() {
-        reentrant::abort_free_reentry();
-    }
-
-    // Untracked before the saved allocator is loaded, so that fewer values are
-    // live across the calls. While the domain is tracked, a complete saved
-    // allocator is published (start publishes it before it tracks), so the
-    // guards below never return early after an untrack.
+    // A free from inside the malloc hook is untracked too: skipping it would
+    // leave a stale entry. The block is untracked before the saved allocator
+    // is loaded, so that fewer values are live across the calls. While the
+    // domain is tracked, a complete saved allocator is published (start
+    // publishes it before it tracks), so the guards below never return early
+    // after an untrack.
     if memalloc_ctx.tracks_calling_thread() {
         // SAFETY: the calling thread holds the profiled GIL.
         unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
@@ -1633,37 +1628,5 @@ for _ in range(20000):
             );
             take_samples();
         });
-    }
-
-    /// Assert builds abort on a free from inside the malloc hook. The free
-    /// runs in a child process running only this test.
-    #[cfg(memalloc_assert_on_reentry)]
-    #[test]
-    fn free_inside_the_malloc_hook_aborts_in_assert_builds() {
-        use std::os::unix::process::ExitStatusExt;
-
-        const CHILD: &str = "PYROSCOPE_TEST_FREE_REENTRY_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let _guard = super::super::reentrant::ReentrantGuard::acquire();
-            // The check comes first: the block and the context are not used.
-            memalloc_free(GLOBAL_MEMALLOC_CTX.as_ctx(), ptr::dangling_mut());
-            unreachable!("the free returned");
-        }
-
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "memory::alloc::tests::free_inside_the_malloc_hook_aborts_in_assert_builds",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr),
-            "[memalloc] FATAL: reentrant allocator hook detected: malloc -> free\n",
-            "{out:?}"
-        );
     }
 }

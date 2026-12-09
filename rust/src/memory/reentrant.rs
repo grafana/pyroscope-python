@@ -1,9 +1,7 @@
 //! Per-thread reentrancy guard for the allocator hooks.
 //!
 //! The flag is set while an allocator hook runs on this thread. A nested hook
-//! call then skips heap tracking, which would corrupt the tracker; assert
-//! builds abort instead, and their free hook also aborts on a free from inside
-//! the malloc hook.
+//! call then skips heap tracking, which would corrupt the tracker.
 //!
 //! The `thread_local!` is const-initialised and holds a `Cell<bool>`, which
 //! has no destructor, so std makes it a plain `#[thread_local]` static: no lazy
@@ -25,10 +23,8 @@ thread_local! {
 /// Holds this thread's flag; dropping the guard clears it.
 ///
 /// [`ReentrantGuard::acquire`] returns `None` if the flag is already set (a
-/// reentrant call), and the caller skips heap tracking. Assert builds
-/// (`PYROSCOPE_MEMALLOC_ASSERT_ON_REENTRY=1`, see `rust/build.rs`) abort
-/// instead. Only a guard that set the flag exists, so dropping one always
-/// clears it.
+/// reentrant call), and the caller skips heap tracking. Only a guard that set
+/// the flag exists, so dropping one always clears it.
 ///
 /// Bind the guard to a named variable (`let Some(_guard) = ... else`):
 /// binding it to `_` drops it, and clears the flag, immediately. It is
@@ -43,9 +39,6 @@ impl ReentrantGuard {
     pub(crate) fn acquire() -> Option<Self> {
         if MEMALLOC_ON_THREAD.replace(true) {
             // Already set: the flag belongs to the outer guard on this thread.
-            if cfg!(memalloc_assert_on_reentry) {
-                abort_malloc_reentry();
-            }
             return None;
         }
         Some(Self {
@@ -61,29 +54,9 @@ impl Drop for ReentrantGuard {
     }
 }
 
-/// Runs inside an allocator hook, so only `write(2)` and `abort`: no
-/// formatting, no panic.
-#[cold]
-fn abort_malloc_reentry() -> ! {
-    abort_reentry(b"[memalloc] FATAL: reentrant allocator hook detected: malloc -> malloc\n")
-}
-
-/// The free hook ran while the malloc hook was running on this thread. Assert
-/// builds only.
-#[cold]
-pub(super) fn abort_free_reentry() -> ! {
-    abort_reentry(b"[memalloc] FATAL: reentrant allocator hook detected: malloc -> free\n")
-}
-
-fn abort_reentry(msg: &[u8]) -> ! {
-    // SAFETY: `msg` is valid for `msg.len()` bytes.
-    let _ = unsafe { libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
-    std::process::abort()
-}
-
 /// Whether an allocator hook is running on the calling thread.
-#[inline]
-pub(super) fn memalloc_on_thread() -> bool {
+#[cfg(test)]
+fn memalloc_on_thread() -> bool {
     MEMALLOC_ON_THREAD.get()
 }
 
@@ -109,10 +82,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        memalloc_assert_on_reentry,
-        ignore = "a nested acquire aborts in assert builds, see nested_acquire_aborts_in_assert_builds"
-    )]
     fn nested_acquire_does_not_acquire_or_release() {
         assert!(!memalloc_on_thread());
         let outer = ReentrantGuard::acquire().expect("the flag is clear, so the guard acquires");
@@ -152,36 +121,5 @@ mod tests {
         );
         drop(guard);
         assert!(!memalloc_on_thread());
-    }
-
-    /// Assert builds abort on a nested acquire. The nested acquire runs in a
-    /// child process running only this test.
-    #[cfg(memalloc_assert_on_reentry)]
-    #[test]
-    fn nested_acquire_aborts_in_assert_builds() {
-        use std::os::unix::process::ExitStatusExt;
-
-        const CHILD: &str = "PYROSCOPE_TEST_REENTRANT_ABORT_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let _outer = ReentrantGuard::acquire();
-            let _inner = ReentrantGuard::acquire();
-            unreachable!("the nested acquire returned");
-        }
-
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "memory::reentrant::tests::nested_acquire_aborts_in_assert_builds",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr),
-            "[memalloc] FATAL: reentrant allocator hook detected: malloc -> malloc\n",
-            "{out:?}"
-        );
     }
 }

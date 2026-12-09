@@ -636,31 +636,28 @@ fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
 
         // A reentrant call (here: inside another hook's guard) is not
         // sampled, but its bytes count towards the next sample: the guard is
-        // taken after the sampling decision. Assert builds abort on it
-        // instead.
-        if !cfg!(memalloc_assert_on_reentry) {
-            let outer = super::reentrant::ReentrantGuard::acquire().unwrap();
-            // The next target is 452.
-            assert_eq!(targets[4], 452);
-            module
-                .getattr("sized")
-                .unwrap()
-                .call1((0x20000, 500))
-                .unwrap();
-            drop(outer);
-            assert_eq!(take_samples(), vec![]);
-            module
-                .getattr("sized")
-                .unwrap()
-                .call1((0x20010, 100))
-                .unwrap();
-            assert_eq!(take_samples(), vec![(sized.clone(), vec![6, 600, 0, 0])]);
-            heap_untrack(0x20000);
-            assert_eq!(
-                take_heap_samples(py),
-                vec![(sized.clone(), vec![0, 0, 4 * heap_count, 1700])]
-            );
-        }
+        // taken after the sampling decision.
+        let outer = super::reentrant::ReentrantGuard::acquire().unwrap();
+        // The next target is 452.
+        assert_eq!(targets[4], 452);
+        module
+            .getattr("sized")
+            .unwrap()
+            .call1((0x20000, 500))
+            .unwrap();
+        drop(outer);
+        assert_eq!(take_samples(), vec![]);
+        module
+            .getattr("sized")
+            .unwrap()
+            .call1((0x20010, 100))
+            .unwrap();
+        assert_eq!(take_samples(), vec![(sized.clone(), vec![6, 600, 0, 0])]);
+        heap_untrack(0x20000);
+        assert_eq!(
+            take_heap_samples(py),
+            vec![(sized.clone(), vec![0, 0, 4 * heap_count, 1700])]
+        );
         heap::memalloc_heap_tracker_deinit_no_cpython(py);
         // The GC (disabled during traceback collection before 3.12) is back
         // to its state.
