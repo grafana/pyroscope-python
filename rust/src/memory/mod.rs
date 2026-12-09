@@ -1,6 +1,6 @@
-//! The memory profiler: dd-trace-py's memalloc allocator hooks and heap
-//! tracker (see `README.md` for which module comes from which dd source), and
-//! the memory profile they export to.
+//! The memory profiler: allocator hooks, a heap tracker, and the memory
+//! profile they export to. Derived from dd-trace-py's memory profiler, see
+//! `README.md`.
 
 mod alloc;
 #[cfg(all(test, not(miri)))]

@@ -35,7 +35,7 @@ pub(super) const CANONICAL_FIXED: &[([u64; 2], u64)] = &[
     ([2147483646, 2147483646], 0x3fefffffffffffff),
 ];
 
-// exponential_distribution<double>(1 / (sample_size + 1)) of minstd_rand(dd_seed(sample_size)), as f64 bits.
+// exponential_distribution<double>(1 / (sample_size + 1)) of minstd_rand(engine_seed(sample_size)), as f64 bits.
 pub(super) const EXPONENTIAL: &[(u32, [u64; 8])] = &[
     (0, [0x3fe84ead5bd5eb08, 0x40037c1d1869c28e, 0x3fdb78e59464e0d7, 0x400ad7bc47925bce, 0x3fa2df42128b4b01, 0x3fd771eff802f246, 0x3ff70831b96dfb5c, 0x3fe46c56c7bb17c0]),
     (1024, [0x40537cb93919b57c, 0x40247eb4ba23b9de, 0x4071c70a9ba6beb5, 0x408a5708ba1dd1e6, 0x407c440c1bfbd10d, 0x409d4757f80ac13b, 0x40b65e72db828267, 0x40b4426e8b11d3c0]),
@@ -43,8 +43,8 @@ pub(super) const EXPONENTIAL: &[(u32, [u64; 8])] = &[
     (4294967295, [0x41b6bff771332e2f, 0x4201c6b84f2d6b4c, 0x41caec5bed4d9fdd, 0x41e03d8951814ce0, 0x41f5c55350eaebfc, 0x41ea4cbc53da359a, 0x41fa89060c019d8c, 0x41e6f0718a66fa14]),
 ];
 
-// dd's sampling targets for a heap tracker of sample_size: the constructor's,
-// then one per reset_sampling_state_no_cpython.
+// The sampling targets of a heap tracker of sample_size: the first, then one per
+// reset_sampling_state_no_cpython.
 pub(super) const NEXT_SAMPLE_SIZE: &[(u32, [u32; 12])] = &[
     (0, [0, 2, 0, 3, 0, 0, 1, 0, 0, 0, 0, 0]),
     (1, [0, 4, 0, 1, 2, 1, 3, 1, 10, 6, 1, 2]),
@@ -61,7 +61,7 @@ pub(super) const NEXT_SAMPLE_SIZE: &[(u32, [u32; 12])] = &[
     (4294967295, [381679473, 4294967295, 903395290, 2179746444, 4294967295, 3529892510, 4294967295, 3078851667, 4294967295, 4294967295, 2384627845, 4294967295]),
 ];
 
-// dd's heap count: (size, sample_size, count).
+// heap_count: (size, sample_size, count).
 pub(super) const HEAP_COUNT: &[(usize, u64, i64)] = &[
     (0, 524288, 524288),
     (1, 524288, 524288),
@@ -78,7 +78,7 @@ pub(super) const HEAP_COUNT: &[(usize, u64, i64)] = &[
     (4294967295, 4294967295, 1),
 ];
 
-// dd's allocation count: (size, weighted_size, count).
+// alloc_count: (size, weighted_size, count).
 pub(super) const ALLOC_COUNT: &[(usize, usize, usize)] = &[
     (0, 0, 0),
     (0, 100, 100),

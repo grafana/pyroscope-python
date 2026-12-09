@@ -1,38 +1,26 @@
-//! Version-specific frame-walking helpers for the memalloc profiler.
+//! Version-specific reads of CPython frames, code objects and strings for the
+//! traceback walk.
 //!
-//! Port of dd's `_memalloc_frame.h` (`memalloc_get_lineno`) and of the profiling
-//! helpers it includes, `profiling_helpers/frame_accessors.h` and
-//! `version_compat.h`, plus the string reader of `_memalloc_tb.cpp`
-//! (`unicode_to_sv_no_alloc`).
-//!
-//! All helpers use direct struct field reads: no new Python references are
-//! created, no `Py_INCREF`/`Py_DECREF`, and no calls that can allocate or free
-//! Python objects. This is critical because these helpers run inside CPython's
-//! `PYMEM_DOMAIN_OBJ` allocator hook.
-//!
-//! dd compiles against CPython's internal headers (`Py_BUILD_CORE`); here the
-//! offsets come from `pyroscope-python-offsets`, whose checked-in layouts are
-//! verified against the target interpreter's headers at build time and are
-//! selected by pyo3's `Py_3_*` cfgs: the extension is built per Python minor
-//! version, as dd's C++ is.
+//! Every helper reads struct fields directly: no new references, no
+//! `Py_INCREF`/`Py_DECREF`, and no call that can allocate or free Python
+//! objects, because they run inside the allocator hooks. The offsets come from
+//! `pyroscope-python-offsets`, whose checked-in layouts are verified against
+//! the target interpreter's headers at build time and selected by pyo3's
+//! `Py_3_*` cfgs: the extension is built per Python minor version.
 //!
 //! # Safety
 //!
-//! Every function here requires the GIL to be held by the calling thread, which
-//! is the case in the `PYMEM_DOMAIN_OBJ` and `PYMEM_DOMAIN_MEM` allocator hooks
-//! when they collect a traceback (they check that the thread holds the
-//! profiled GIL, see the module docs of [`super::alloc`]; the GIL of the
-//! interpreter that owns the walked frames, which is all that matters here).
-//! The frame chain of the current thread then cannot change under us, each
-//! frame on it holds a strong reference to its code object, and a code object
-//! holds its name, filename and line table: all of them are alive and
-//! immutable for the duration of the walk. Plain loads are therefore enough
-//! (unlike the signal sampler, which walks frames from a signal handler and
-//! reads code objects from another thread, through kindasafe). The pointers
-//! must come from the current thread's frame chain.
+//! Every function here requires the calling thread to hold the GIL of the
+//! interpreter that owns the walked frames, as the allocator hooks do when they
+//! collect a traceback (they check for the profiled GIL, see
+//! [`super::alloc`]). The thread's frame chain then cannot change, each frame
+//! holds a strong reference to its code object, and a code object holds its
+//! name, filename and line table: all of them are alive and immutable for the
+//! duration of the walk. Plain loads are therefore enough (unlike the signal
+//! sampler, which reads another thread's frames through kindasafe). The
+//! pointers must come from the current thread's frame chain.
 //!
-//! Free-threaded CPython is unsupported (the build fails on `Py_GIL_DISABLED`):
-//! direct frame walking relies on the GIL-held allocator hook.
+//! Free-threaded CPython is unsupported (the build fails on `Py_GIL_DISABLED`).
 
 use std::ffi::c_ulong;
 
@@ -41,8 +29,7 @@ use pyroscope_python_offsets as layout;
 
 use super::linetable::parse_linetable;
 
-/// dd's `DataDog::py_frame_t`: CPython's `_PyInterpreterFrame`, read at the
-/// offsets of the target version.
+/// CPython's `_PyInterpreterFrame`, read at the offsets of the target version.
 #[repr(C)]
 pub(super) struct InterpreterFrame {
     _opaque: [u8; 0],
@@ -54,9 +41,8 @@ pub(super) struct CodeObject {
     _opaque: [u8; 0],
 }
 
-// On Python 3.14+, f_executable is a _PyStackRef tagged pointer. Assert the
-// alignment invariant that tag masking relies on (dd's static_assert in
-// version_compat.h). Expected on our supported 64-bit builds.
+// From Python 3.14, f_executable is a tagged _PyStackRef: masking off its low
+// 3 bits relies on this alignment.
 #[cfg(Py_3_14)]
 const _: () = {
     assert!(align_of::<PyObject>() >= 8);
@@ -86,8 +72,7 @@ unsafe fn field<T: Copy, B>(base: *const B, offset: usize) -> T {
     unsafe { base.byte_add(offset).cast::<T>().read() }
 }
 
-/// dd's `DataDog::get_frame_from_tstate`: the innermost interpreter frame of
-/// the thread state, as a borrowed frame pointer (no reference created).
+/// The innermost interpreter frame of the thread state.
 ///
 /// # Safety
 ///
@@ -96,14 +81,14 @@ unsafe fn field<T: Copy, B>(base: *const B, offset: usize) -> T {
 pub(super) unsafe fn get_frame_from_tstate(tstate: *mut PyThreadState) -> *const InterpreterFrame {
     #[cfg(Py_3_13)]
     {
-        // Python 3.13+: current_frame is directly on PyThreadState.
+        // 3.13+: tstate->current_frame.
         // SAFETY: the caller's contract.
         unsafe { field(tstate, layout::THREAD_FRAME) }
     }
     #[cfg(not(Py_3_13))]
     {
-        // Python 3.11-3.12: current_frame is on the _PyCFrame.
-        // cframe can be NULL while a thread is still being initialized.
+        // 3.11-3.12: tstate->cframe->current_frame. cframe can be NULL while a
+        // thread is still being initialized.
         // SAFETY: the caller's contract; a non-null cframe is the thread's.
         unsafe {
             let cframe: *const u8 = field(tstate, layout::THREAD_FRAME);
@@ -116,8 +101,7 @@ pub(super) unsafe fn get_frame_from_tstate(tstate: *mut PyThreadState) -> *const
     }
 }
 
-/// dd's `DataDog::get_previous_frame`: the caller's frame (one level up the
-/// call stack), without creating a new reference.
+/// The caller's frame (`previous`).
 ///
 /// # Safety
 ///
@@ -128,22 +112,17 @@ pub(super) unsafe fn get_previous_frame(frame: *const InterpreterFrame) -> *cons
     unsafe { field(frame, layout::PREVIOUS) }
 }
 
-/// dd's `DataDog::get_code_from_frame`: the code object for the frame as a
-/// borrowed reference.
+/// The frame's code object.
 ///
 /// # Safety
 ///
 /// `frame` is on the current thread's frame chain and the GIL is held.
 #[inline]
 unsafe fn get_code_from_frame(frame: *const InterpreterFrame) -> *const CodeObject {
-    // SAFETY: the caller's contract. Python 3.9-3.12: f_code is a direct
-    // PyCodeObject*. Python 3.13: f_executable is an untagged PyObject*.
+    // SAFETY: the caller's contract. 3.11-3.12: f_code; 3.13: f_executable,
+    // an untagged PyObject*.
     let executable: usize = unsafe { field(frame, layout::EXECUTABLE) };
-    // Python 3.14+: f_executable is a _PyStackRef (tagged pointer).
-    // Clear the tag bits to recover the PyObject* pointer.
-    // Masking with ~7 (clearing 3 lowest bits) safely covers all
-    // configs (debug, free-threading, release), since PyObject* is
-    // always aligned to at least 8 bytes.
+    // 3.14+: f_executable is a tagged _PyStackRef; clear the tag bits.
     #[cfg(Py_3_14)]
     let executable = executable & !7;
     executable as *const CodeObject
@@ -188,14 +167,11 @@ unsafe fn frame_is_incomplete(frame: *const InterpreterFrame, code: *const CodeO
     }
 }
 
-/// dd's `DataDog::get_code_if_not_skip`: the frame's code object if the frame
-/// should be walked, or null if it should be skipped. Skipped frames are:
+/// The frame's code object, or null for a frame the walk skips:
 ///   - frames whose code slot is NULL or not a real `PyCodeObject`
-///   - Python 3.12+ "cstack"/interpreter shim frames
+///   - Python 3.12+ frames not owned by a thread or a generator (C stack and
+///     interpreter shim frames)
 ///   - Python 3.11 incomplete frames (`prev_instr < firsttraceable`)
-///
-/// Dereferences the code object's type (`PyCode_Check`), which is safe because
-/// the GIL is held and the frame keeps its code alive.
 ///
 /// # Safety
 ///
@@ -223,9 +199,7 @@ pub(super) unsafe fn get_code_if_not_skip(frame: *const InterpreterFrame) -> *co
     }
 }
 
-/// dd's `DataDog::get_code_name`: the best available function name for a code
-/// object. `co_qualname` (Python 3.11+) provides richer context (e.g.,
-/// `Class.method`). Returns a borrowed reference.
+/// `co_qualname` (e.g. `Class.method`), or `co_name` if it is null.
 ///
 /// # Safety
 ///
@@ -244,7 +218,7 @@ pub(super) unsafe fn get_code_name(code: *const CodeObject) -> *const PyObject {
     }
 }
 
-/// `code->co_filename`, a borrowed reference.
+/// `co_filename`.
 ///
 /// # Safety
 ///
@@ -255,11 +229,10 @@ pub(super) unsafe fn get_code_filename(code: *const CodeObject) -> *const PyObje
     unsafe { field(code, layout::CO_FILENAME) }
 }
 
-/// dd's `DataDog::get_lasti`: the last-instruction index of the frame, in
-/// `_Py_CODEUNIT` units, suitable for passing to [`parse_linetable`].
+/// The frame's instruction index, in `_Py_CODEUNIT` units, for
+/// [`parse_linetable`]:
 ///
-/// - Python 3.13+: `instr_ptr` points to the CURRENT instruction. No -1
-///   adjustment needed.
+/// - Python 3.13+: `instr_ptr` points to the current instruction.
 /// - Python 3.11-3.12: `prev_instr` points to the last executed instruction.
 ///
 /// # Safety
@@ -271,25 +244,13 @@ unsafe fn get_lasti(frame: *const InterpreterFrame, code: *const CodeObject) -> 
     // SAFETY: the caller's contract.
     let instr: usize = unsafe { field(frame, layout::INSTR) };
     let first = (code as usize).wrapping_add(layout::CO_CODE_ADAPTIVE);
-    // static_cast<int>(frame->instr_ptr - _PyCode_CODE(code)): a pointer
-    // difference in code units, truncated to int.
+    // instr - _PyCode_CODE(code), in code units, truncated to int.
     ((instr as isize).wrapping_sub(first as isize) / layout::CODEUNIT_SIZE as isize) as i32
 }
 
-/// dd's `memalloc_get_lineno`: the current line number for the frame, from
-/// parsing the line table directly, without calling `PyCode_Addr2Line()`.
-///
-/// We avoid `PyCode_Addr2Line` because CPython does not guarantee it is
-/// allocation-free, and we are called from inside the allocator hook where any
-/// allocation or free would cause reentrant undefined behaviour.
-///
-/// The table bytes are `PyBytes_AS_STRING` / `PyBytes_GET_SIZE` of
-/// `co_linetable`, which are struct field reads on `PyBytesObject` (`ob_sval` /
-/// `ob_size`). The parsing is pure byte arithmetic.
-///
-/// Allocation safety: this function only performs pointer arithmetic and byte
-/// reads from already-owned objects. It does not allocate, decref, or touch
-/// Python exception state.
+/// The frame's current line, parsed from `co_linetable` (its `ob_sval` and
+/// `ob_size`). Not `PyCode_Addr2Line`, which CPython does not guarantee to be
+/// allocation-free.
 ///
 /// # Safety
 ///
@@ -315,18 +276,13 @@ pub(super) unsafe fn memalloc_get_lineno(
     }
 }
 
-/// dd's `unicode_to_sv_no_alloc` (`_memalloc_tb.cpp`): the text of a Python
-/// unicode object without any CPython API calls that could allocate, free, or
-/// touch error state.
+/// The text of a Python `str`, read with field reads only (`PyUnicode_Check`,
+/// `PyUnicode_IS_COMPACT_ASCII`, `PyUnicode_DATA`, `PyUnicode_GET_LENGTH`).
 ///
-/// Uses only inline struct-field reads: `PyUnicode_Check`,
-/// `PyUnicode_IS_COMPACT_ASCII`, `PyUnicode_DATA`, `PyUnicode_GET_LENGTH`.
-///
-/// For non-ASCII strings (extremely rare for function names and filenames),
-/// returns `"<non-ascii>"` rather than calling `PyUnicode_AsUTF8AndSize`, which
-/// can trigger allocation of a UTF-8 cache via `PyObject_Malloc`. That includes
-/// instances of `str` subclasses, which are never compact. NULL or a non-`str`
-/// object gives `"<unknown>"`.
+/// A string that is not compact ASCII, including any instance of a `str`
+/// subclass, gives `"<non-ascii>"`: `PyUnicode_AsUTF8AndSize` can allocate its
+/// UTF-8 cache with `PyObject_Malloc`. NULL or a non-`str` object gives
+/// `"<unknown>"`.
 ///
 /// # Safety
 ///

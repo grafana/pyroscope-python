@@ -635,9 +635,9 @@ fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
         );
 
         // A reentrant call (here: inside another hook's guard) is not
-        // sampled, but its bytes count towards the next sample, as in dd,
-        // where the guard is taken after the sampling decision. Assert
-        // builds abort on it instead.
+        // sampled, but its bytes count towards the next sample: the guard is
+        // taken after the sampling decision. Assert builds abort on it
+        // instead.
         if !cfg!(memalloc_assert_on_reentry) {
             let outer = super::reentrant::ReentrantGuard::acquire().unwrap();
             // The next target is 452.
@@ -889,7 +889,7 @@ fn code_units(code: &Bound<'_, PyAny>) -> usize {
 }
 
 #[test]
-fn skips_frames_like_dd() {
+fn skips_shim_incomplete_and_non_code_frames() {
     let _guard = lock();
     Python::attach(|py| {
         let module = module(py, "memalloc_stacks.py", "memalloc_stacks_skip");

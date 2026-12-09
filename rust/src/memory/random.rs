@@ -1,25 +1,16 @@
-//! The pieces of libstdc++'s `<random>` that dd's heap sampler uses, ported so
-//! that the sampling targets are the ones dd draws.
+//! The heap sampler's random numbers, as libstdc++'s `<random>` draws them.
 //!
-//! dd's `heap_tracker_t` (`_memalloc_heap.cpp`) draws every sampling target
-//! with
-//!
-//! ```c++
-//! std::exponential_distribution<double> dist(1.0 / (static_cast<double>(sample_size) + 1.0));
-//! double draw = dist(rng); // rng: std::minstd_rand
-//! ```
-//!
-//! This module follows libstdc++'s implementation of those (GCC 13,
-//! `bits/random.h` / `bits/random.tcc`), operation for operation:
 //! [`MinstdRand`] is `std::minstd_rand`, [`generate_canonical`] is
 //! `std::generate_canonical<double, 53>` (which the distribution's
 //! `__detail::_Adaptor` calls), and [`ExponentialDistribution`] is
-//! `std::exponential_distribution<double>`. The tests compare all three with
-//! values printed by `scripts/tests/memalloc_heap_sampling.cpp`, compiled with
-//! g++ against libstdc++.
+//! `std::exponential_distribution<double>`, each following libstdc++ (GCC 13,
+//! `bits/random.h` / `bits/random.tcc`) operation for operation, on every
+//! platform. The tests compare all three with values printed by
+//! `scripts/tests/memalloc_heap_sampling.cpp`, compiled with g++ against
+//! libstdc++.
 //!
-//! Two caveats, both below the resolution of the integer sampling targets the
-//! heap tracker uses (the tests check that the targets are the same):
+//! Two caveats, both below the resolution of the integer sampling targets (the
+//! tests check that the targets are the same):
 //!  - `ln` is the platform libm's `log`, as `std::log` is. Its last bit can
 //!    differ between libm implementations.
 //!  - Rust never fuses `a * b + c` into an FMA. GCC does by default for C++
@@ -27,9 +18,6 @@
 //!    with `-march=native`), which changes the last bits of
 //!    `generate_canonical`. The reference values are from x86-64 without FMA,
 //!    like the x86-64 wheel builds.
-//!
-//! Built against libc++ (as on macOS), dd's code draws from a different
-//! `<random>` implementation; this port follows libstdc++ on every platform.
 
 /// `std::minstd_rand`: `std::linear_congruential_engine<std::uint_fast32_t,
 /// 48271, 0, 2147483647>`.
@@ -140,7 +128,7 @@ pub(crate) fn generate_canonical(mut draw: impl FnMut() -> u64) -> f64 {
 }
 
 /// `std::exponential_distribution<double>`. It keeps no state between draws,
-/// so dd constructing one for every draw changes nothing.
+/// so a new one for every draw draws the same numbers.
 pub(crate) struct ExponentialDistribution {
     lambda: f64,
 }
@@ -166,8 +154,8 @@ mod tests {
     use super::super::sampling_reference::{CANONICAL, CANONICAL_FIXED, EXPONENTIAL, MINSTD};
     use super::*;
 
-    /// dd's seed for a heap tracker's engine (`heap_tracker_t` constructor).
-    fn dd_seed(sample_size: u32) -> u64 {
+    /// The seed of a heap tracker's engine (see `HeapTracker::new`).
+    fn engine_seed(sample_size: u32) -> u64 {
         (if sample_size != 0 {
             sample_size
         } else {
@@ -230,7 +218,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn exponential_distribution_matches_libstdcxx() {
         for (sample_size, expected) in EXPONENTIAL {
-            let mut rng = MinstdRand::new(dd_seed(*sample_size));
+            let mut rng = MinstdRand::new(engine_seed(*sample_size));
             let dist = ExponentialDistribution::new(1.0 / (f64::from(*sample_size) + 1.0));
             for (index, expected) in expected.iter().enumerate() {
                 let got = dist.sample(|| rng.next());
@@ -249,7 +237,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn exponential_distribution_at_the_ends_of_the_canonical_range() {
         let dist = ExponentialDistribution::new(1.0);
-        // u = 0: -log(1) is -0.0, which dd's cast turns into a 0 target.
+        // u = 0: -log(1) is -0.0, which the heap tracker's cast turns into a
+        // 0 target.
         let draw = dist.sample(|| MinstdRand::MIN);
         assert_eq!(draw, 0.0);
         assert!(draw.is_sign_negative());

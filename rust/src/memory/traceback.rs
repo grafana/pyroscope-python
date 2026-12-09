@@ -1,10 +1,5 @@
 //! Traceback collection for sampled allocations.
 //!
-//! Port of dd's `_memalloc_tb.{h,cpp}` (`traceback_t`) together with
-//! `pyroscope/Pyroscope.h` of the grafana/dd-trace-py fork (`Pyroscope::Sample`),
-//! which takes the place of Datadog's `Sample`: it holds a sample's frames and
-//! values and exports them to Pyroscope's memory profile.
-//!
 //! A [`Traceback`] is created (or reused from the heap tracker's pool) for every
 //! sampled allocation, inside the allocator hook. It walks the current thread's
 //! Python frames with direct struct reads (see [`super::frame`]), interns the
@@ -29,22 +24,20 @@ use crate::encode::pprof::{InternedFrame, MemoryProfile, PProfBuilder, StringID}
 /// Limited by the backend's maximum accepted frame count.
 pub(crate) const TRACEBACK_MAX_NFRAME: u16 = 600;
 
-/// Hard cap on raw frame-chain traversal.
-/// Keep this separate from [`TRACEBACK_MAX_NFRAME`] so skipped or malformed frames
-/// cannot leave the allocator-hook walk effectively unbounded. Set above the
-/// backend frame limit while still keeping allocator-hook traversal finite.
+/// Cap on the frames walked, skipped ones included, so that skipped or
+/// malformed frames cannot make the walk in the allocator hook unbounded.
 const TRACEBACK_MAX_WALKED_NFRAME: usize = 1024;
 
 /// The maximum number of traceback samples we can store in the heap profiler.
 pub(crate) const TRACEBACK_ARRAY_MAX_COUNT: usize = u16::MAX as usize;
 
-/// Pyroscope: the buffer that every walk fills (see [`Sample::begin_walk`]),
-/// with room for the longest one: `max_nframe` frames and the truncation
-/// marker. Allocated by the first walk, and kept. The walks run with the
-/// profiled GIL, which [`GilCell`] stands for.
+/// The buffer that every walk fills (see [`Sample::begin_walk`]), with room
+/// for the longest one: `max_nframe` frames and the truncation marker.
+/// Allocated by the first walk, and kept. The walks run with the profiled GIL,
+/// which [`GilCell`] stands for.
 static WALK_BUFFER: GilCell<Vec<InternedFrame>> = GilCell::new(Vec::new());
 
-/// The values of one sampled allocation, as `Pyroscope::Sample` held them.
+/// The values of one sampled allocation.
 #[derive(Default)]
 pub(crate) struct SampleValues {
     pub(crate) alloc_space: usize,
@@ -53,8 +46,7 @@ pub(crate) struct SampleValues {
     pub(crate) heap_count: usize,
 }
 
-/// Pyroscope's `Pyroscope::Sample`: interned frames, innermost first, and the
-/// values of one sampled allocation.
+/// Interned frames, innermost first, and the values of one sampled allocation.
 pub(crate) struct Sample {
     frames: Vec<InternedFrame>,
     max_nframes: usize,
@@ -65,11 +57,8 @@ pub(crate) struct Sample {
 impl Sample {
     fn new(max_nframes: usize) -> Self {
         Self {
-            // Pyroscope deviation: Pyroscope::Sample reserves room for
-            // max_nframes + 1 frames (the truncation marker) in every sample.
-            // That is 1.5 KB at the default 128 frames, whatever the depth,
-            // for every tracked allocation. Here a walk fills WALK_BUFFER and
-            // the sample keeps exactly its frames (see begin_walk).
+            // No reserve: a walk fills WALK_BUFFER, and the sample keeps
+            // exactly its frames (see end_walk).
             frames: Vec::new(),
             max_nframes,
             values: SampleValues::default(),
@@ -77,10 +66,10 @@ impl Sample {
         }
     }
 
-    /// Pyroscope: starts a walk. Until [`Sample::end_walk`], the frames are
-    /// pushed into `buffer`, which takes the place of the sample's own,
-    /// empty, frames; it has room for `max_nframe` frames and the truncation
-    /// marker, so the walk does not reallocate.
+    /// Starts a walk. Until [`Sample::end_walk`], the frames are pushed into
+    /// `buffer`, which takes the place of the sample's own, empty, frames; it
+    /// has room for `max_nframe` frames and the truncation marker, so the walk
+    /// does not reallocate.
     fn begin_walk(&mut self, buffer: &mut Vec<InternedFrame>, max_nframe: u16) {
         // A new sample, or one cleared when it was returned to the pool.
         debug_assert!(self.frames.is_empty() && buffer.is_empty());
@@ -88,17 +77,14 @@ impl Sample {
         std::mem::swap(&mut self.frames, buffer);
     }
 
-    /// Pyroscope: ends a walk started with [`Sample::begin_walk`]. The sample
-    /// gets its own frames back, with the walked frames moved in, and
-    /// `buffer` is empty again.
+    /// Ends a walk started with [`Sample::begin_walk`]. The sample gets its
+    /// own frames back, with the walked frames moved in, and `buffer` is
+    /// empty again.
     ///
-    /// The frames get exactly the room they need. A new sample allocates it,
-    /// as `Pyroscope::Sample` allocated its reserve; a pooled one keeps the
-    /// room of its earlier samples and reallocates only for a deeper stack
-    /// than any of them, so a pooled sample of a stack that fits allocates
-    /// nothing, as in `Pyroscope::Sample`. (Rust allocates with libc
-    /// `malloc`, not the Python allocator, so this does not re-enter the
-    /// hooks.)
+    /// The frames get exactly the room they need, which keeps tracked samples
+    /// small. A pooled sample keeps the room of its earlier samples and
+    /// reallocates only for a deeper stack than any of them. (Rust allocates
+    /// with libc `malloc`, so this does not re-enter the hooks.)
     fn end_walk(&mut self, buffer: &mut Vec<InternedFrame>) {
         std::mem::swap(&mut self.frames, buffer);
         // Exactly, as `append` alone would grow the room amortized.
@@ -135,13 +121,10 @@ impl Sample {
     /// Ends a walk: after a truncated one, appends the countless
     /// `<truncated>` frame on the root side, once.
     ///
-    /// Pyroscope deviation: `Pyroscope::Sample` appends the marker at its
-    /// first export, which here always follows the walk right away (the heap
-    /// tracker exports every sample before it tracks it), so the frames are
-    /// the same. Appending it with the walk's string-table lock leaves the
-    /// exports nothing to intern: the heap export can then hold the profile
-    /// builder's lock for all its samples, which the lock order would not
-    /// allow if it interned.
+    /// The walk appends it, with its string-table lock, so that exports
+    /// intern nothing: the heap export can then hold the profile builder's
+    /// lock for all its samples, which the lock order (string table first)
+    /// would not allow if it interned.
     fn push_truncation_marker(&mut self, strings: &mut Interner) {
         if self.truncated {
             const MARKER: &str = "<truncated>";
@@ -187,8 +170,7 @@ impl Sample {
         super::add_sample(pb, &self.frames, &self.values);
     }
 
-    /// Pyroscope patch: appends one countless `<truncated>` frame where upstream
-    /// appends `<N frame(s) omitted>`.
+    /// Frames were dropped: see [`Sample::push_truncation_marker`].
     fn incr_dropped_frames(&mut self) {
         self.truncated = true;
     }
@@ -214,15 +196,13 @@ impl Sample {
     }
 }
 
-/// dd's `traceback_t`. Its `birth_ns` is not kept: Pyroscope exports no
-/// object ages.
+/// The frames and values of one sampled allocation.
 pub(crate) struct Traceback {
     pub(crate) sample: Sample,
 }
 
 impl Traceback {
-    /// dd's constructor: also collects frames from the current Python frame
-    /// chain, see [`Traceback::init_sample`].
+    /// A new traceback, initialized with [`Traceback::init_sample`].
     ///
     /// # Safety
     ///
@@ -246,14 +226,9 @@ impl Traceback {
         tb
     }
 
-    /// dd's `traceback_t::init_sample`: initialize/populate this traceback with
-    /// allocation data and collect frames. Assumes sample buffers are already
-    /// clean (cleared when returned to the pool). Stack walking uses direct
-    /// CPython struct reads to avoid allocator reentry from refcount churn
-    /// while still collecting Python frames.
-    ///
-    /// Pyroscope: the frames are those of `tstate`, which the caller looked up
-    /// (dd calls `PyThreadState_Get` in `push_stacktrace_to_sample_no_refcount`).
+    /// Initializes this traceback with the allocation's values and the frames
+    /// of `tstate`. The sample is clean: new, or cleared when it was returned
+    /// to the pool.
     ///
     /// # Safety
     ///
@@ -270,14 +245,9 @@ impl Traceback {
     ) {
         self.sample
             .push_alloc(weighted_size, alloc_count(size, weighted_size));
-        // Pyroscope patch: the allocator domain is not exported by the Rust
-        // profile builder.
+        // The memory profile does not record the domain.
         let _ = domain;
 
-        // dd's push_threadinfo_to_sample is not ported: Pyroscope::Sample's
-        // push_threadinfo was a no-op (no thread labels), so its
-        // PyThread_get_thread_ident / PyThread_get_thread_native_id calls had
-        // no effect.
         // SAFETY: the calling thread holds the profiled GIL (see above), and
         // nothing in the walk calls into CPython or uses WALK_BUFFER.
         unsafe {
@@ -291,35 +261,21 @@ impl Traceback {
 }
 
 /// The allocation count of a sample: how many allocations of `size` bytes its
-/// weighted size stands for (from dd's `traceback_t::init_sample`).
+/// weighted size stands for.
 pub(super) fn alloc_count(size: usize, weighted_size: usize) -> usize {
-    // Size 0 allocations are legal and we can hypothetically sample them,
-    // e.g. if an allocation during sampling pushes us over the next sampling threshold,
-    // but we can't sample it, so we sample the next allocation which happens to be 0
-    // bytes. Defensively make sure size isn't 0.
+    // A 0-byte allocation can be sampled, e.g. when a reentrant allocation
+    // reached the target: the next allocation is sampled, whatever its size.
     let adjusted_size = if size > 0 { size } else { 1 };
     let scaled_count = weighted_size as f64 / adjusted_size as f64;
     scaled_count as usize
 }
 
-/// dd's `push_stacktrace_to_sample_no_refcount`: collect frames from the
-/// current thread's frame chain and push them to the sample, innermost first.
+/// Pushes the frames of `tstate` to the sample, innermost first.
 ///
-/// Uses the helpers of [`super::frame`] for direct internal CPython frame
-/// access instead of the public `PyThreadState_GetFrame()` /
-/// `PyFrame_GetBack()` / `PyFrame_GetCode()` APIs. Those public APIs return new
-/// references, meaning every frame visited would require an INCREF + DECREF
-/// pair. Inside an allocator hook those refcount operations can themselves
-/// trigger re-entrant allocations or frees, leading to undefined behaviour.
-///
-/// By reading frame pointers directly (borrowed references, no refcount
-/// change) we eliminate that risk and reduce per-frame overhead.
-///
-/// Pyroscope: walks `tstate`. dd looks it up with `PyThreadState_Get` here,
-/// and pushes a `<no thread state>` frame if it is NULL, which cannot happen
-/// (`PyThreadState_Get` fails fatally then, and on 3.11 dd's caller already
-/// dereferenced it to disable the GC). The heap tracker skips the sample
-/// instead (see `heap::memalloc_heap_track_sampled_invokes_cpython`).
+/// The frames are read directly (see [`super::frame`]), not with
+/// `PyThreadState_GetFrame()` / `PyFrame_GetBack()` / `PyFrame_GetCode()`:
+/// those return new references, and inside an allocator hook their INCREF /
+/// DECREF pairs can themselves allocate or free.
 ///
 /// # Safety
 ///
@@ -334,8 +290,7 @@ unsafe fn push_stacktrace_to_sample_no_refcount(
     // thread's, so every frame reached from it is on the current thread's
     // frame chain and keeps its code object alive; see the frame module docs.
     let current_frame = unsafe { frame::get_frame_from_tstate(tstate) };
-    // Pyroscope: one string-table lock for the whole walk (Pyroscope::Sample
-    // interned each string with its own call). Nothing in the walk takes
+    // One string-table lock for the whole walk. Nothing in the walk takes
     // another lock or calls into CPython.
     let mut strings = Interner::lock();
     if current_frame.is_null() {
@@ -347,16 +302,12 @@ unsafe fn push_stacktrace_to_sample_no_refcount(
     let mut walked_frames: usize = 0;
     let mut current = current_frame;
     while !current.is_null() {
-        // Safety cap on raw frame-chain traversal, independent of emitted
-        // frames, so allocator-hook walking always stays finite.
         walked_frames += 1;
         if walked_frames > TRACEBACK_MAX_WALKED_NFRAME {
             sample.incr_dropped_frames();
             break;
         }
 
-        // Once we've reached the frame cap, record that deeper frames were
-        // omitted and stop before doing more line-number or filename work.
         if pushed_frames >= max_nframe {
             sample.incr_dropped_frames();
             break;

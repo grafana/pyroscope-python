@@ -1,57 +1,36 @@
 //! State that the allocator hooks share, protected by the GIL.
 //!
-//! dd keeps such state in plain globals (`heap_tracker_t::instance` and the
-//! tracker it points to) and relies on the GIL alone: the `PYMEM_DOMAIN_OBJ`
-//! and `PYMEM_DOMAIN_MEM` allocators are only called with the GIL held, and
-//! there is no lock on the hot path. Debug builds check the critical sections
-//! with `memalloc_gil_debug_check_t` / `memalloc_gil_debug_guard_t`
-//! (`_memalloc_debug.h`): the GIL is held, and no critical section starts
-//! while another one is running.
+//! The `PYMEM_DOMAIN_OBJ` and `PYMEM_DOMAIN_MEM` allocators are only called
+//! with the GIL held, so the GIL alone protects the hooks' state, with no lock
+//! on the hot path. From 3.12 a subinterpreter can have its own GIL (PEP 684)
+//! and run the same hooks in parallel, so "the GIL" here is the *profiled
+//! GIL*, the GIL of the interpreter that started the memory profiler: the
+//! hooks only enter a critical section after checking that the calling thread
+//! holds it, and everything else holds a [`Python`] token of that interpreter
+//! (see [`super::alloc`]). That one lock serializes every access.
 //!
-//! "The GIL" is one lock on Python 3.11 only. From 3.12, a subinterpreter can
-//! have its own GIL (PEP 684), and its threads run the same allocator hooks in
-//! parallel with the main interpreter's. Here, "the GIL" is therefore the
-//! *profiled GIL*, the GIL of the interpreter that started the memory
-//! profiler: the hooks only enter a critical section after checking that the
-//! calling thread holds it, and everything else that does holds a [`Python`]
-//! token of that interpreter (see the module docs of [`super::alloc`]). That
-//! one lock serializes every access.
-//!
-//! [`GilCell`] is that, for Rust: the value is only reachable inside
-//! [`GilCell::with`] (on which [`GilCell::get`] and [`GilCell::set`] build),
-//! which hands out a `&mut` for the duration of a closure.
-//! The caller promises that it holds the GIL and that the closure does nothing
-//! that could enter another critical section on the same cell, i.e. nothing
-//! that can call back into the allocator hooks (an allocation or free with the
-//! Python allocator, a Python API call that can run Python code or the garbage
-//! collector) or release the GIL. That is dd's `_no_cpython` contract. Work
+//! The value of a [`GilCell`] is only reachable inside [`GilCell::with`],
+//! which hands out a `&mut` for the duration of a closure. The caller promises
+//! that it holds the GIL and that the closure does nothing that could enter
+//! another critical section on the same cell: no allocation or free with the
+//! Python allocator, no Python API call that can run Python code or the
+//! garbage collector, no GIL release. That is the `_no_cpython` contract. Work
 //! that may call into CPython (`_invokes_cpython`) runs between critical
-//! sections, without any reference into the cell, and the next critical
-//! section looks the state up again, as dd re-checks `instance`.
+//! sections, without a reference into the cell, and the next section looks the
+//! state up again. Rust allocations go to libc `malloc` (the crate has no
+//! `#[global_allocator]`), so they are fine inside a critical section.
 //!
-//! Allocations by Rust code go to libc `malloc` (the crate has no
-//! `#[global_allocator]`), not to the Python allocator, so they do not call
-//! the hooks and are fine inside a critical section.
+//! Debug builds assert in [`GilCell::with`] that the GIL is held and that no
+//! other critical section on the cell is running; inside an allocator hook the
+//! panic aborts. The GIL check is `PyGILState_Check`, which does not know
+//! which GIL, and always passes once a subinterpreter has been created.
 //!
-//! Debug builds keep dd's checks: [`GilCell::with`] asserts that the GIL is
-//! held and that no other critical section on the cell is running. A failed
-//! check panics, which aborts when it happens inside an allocator hook, as
-//! dd's `assert` does. The first check is `PyGILState_Check`, which only
-//! knows whether the thread holds a GIL, not which one, and which CPython
-//! turns off (it then always passes) once a subinterpreter has been created.
-//!
-//! # The GIL token
-//!
-//! [`GilCell::with`] stays `unsafe` for a caller that holds a [`Python`]
-//! token, and there is deliberately no safe `with` that takes one: the token
-//! proves that the GIL is held, but not the second half of the contract. The
-//! closure could still allocate with the Python allocator or call into Python
-//! (with the token it captured), which re-enters the hooks and their critical
-//! sections. A function that takes the token and runs a fixed `_no_cpython`
-//! closure can be safe itself, as the heap tracker's init, deinit and export
-//! are. For `Copy` values, [`GilCell::get`] and [`GilCell::set`] take the
-//! token and are safe: no code runs while they hold the `&mut`. The allocator
-//! hooks hold the GIL by contract, without a token, and use `with`.
+//! [`GilCell::with`] stays `unsafe` for a caller with a [`Python`] token: the
+//! token proves the GIL, not the rest of the contract. A function that takes
+//! the token and runs a fixed `_no_cpython` closure can be safe, as the heap
+//! tracker's init, deinit and export are, and as [`GilCell::get`] and
+//! [`GilCell::set`] are for `Copy` values. The allocator hooks hold the GIL
+//! without a token and use `with`.
 
 use std::cell::UnsafeCell;
 
@@ -60,18 +39,14 @@ use pyo3::Python;
 /// A value accessed only with the GIL held; see the module docs.
 pub(crate) struct GilCell<T> {
     value: UnsafeCell<T>,
-    /// dd's `memalloc_gil_debug_check_t::acquired`: a critical section is
-    /// running.
+    /// A critical section is running.
     #[cfg(debug_assertions)]
     acquired: std::cell::Cell<bool>,
 }
 
 // SAFETY: the value is only accessed through `with`, whose callers hold the
-// profiled GIL (see the module docs): one lock, also when subinterpreters
-// with their own GIL run. It serializes those accesses, and hands the value
-// from thread to thread with the synchronization of its release and
-// acquisition. `T: Send` because the value is used from whichever thread
-// holds that GIL.
+// profiled GIL: one lock, which serializes the accesses and hands the value
+// from thread to thread. `T: Send`: whichever thread holds that GIL uses it.
 unsafe impl<T: Send> Sync for GilCell<T> {}
 
 impl<T> GilCell<T> {
@@ -123,8 +98,7 @@ impl<T: Copy> GilCell<T> {
     }
 }
 
-/// dd's `memalloc_gil_debug_guard_t`: marks a critical section in debug
-/// builds.
+/// Marks a critical section in debug builds.
 #[cfg(debug_assertions)]
 struct DebugSection<'a> {
     acquired: &'a std::cell::Cell<bool>,

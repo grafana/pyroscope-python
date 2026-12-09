@@ -1,22 +1,14 @@
-//! Port of dd's `_memalloc_gc_guard.hpp`.
+//! Temporarily disabling the garbage collector.
 
 use std::ffi::c_int;
 use std::marker::PhantomData;
 
-/// RAII guard for temporarily disabling Python's garbage collector (dd's
-/// `pygc_temp_disable_guard_t`). Disables the GC when created and re-enables it
-/// when dropped, if it was enabled before.
+/// Disables the GC while it lives, and re-enables it on drop if it was enabled
+/// before. A collection runs arbitrary Python code, which can re-enter the
+/// allocator hooks or free what they are working on.
 ///
-/// This is useful for preventing GC from running during critical sections
-/// where we're manipulating memory allocations, as GC can trigger arbitrary
-/// Python code which could cause reentrancy issues or use-after-free bugs.
-///
-/// `PyGC_Disable` / `PyGC_Enable` exist from Python 3.10. The calling code
-/// decides when to use the guard based on the Python version: the heap tracker
-/// only needs it before 3.12.
-///
-/// Like dd's guard it is neither `Clone` nor `Copy`, and it is `!Send`: it
-/// must be dropped with the GIL held, on the thread that created it.
+/// `!Send`: it must be dropped with the GIL held, on the thread that created
+/// it.
 #[must_use = "dropping the guard re-enables the GC at once"]
 pub(crate) struct PyGcTempDisableGuard {
     was_enabled: c_int,
@@ -28,10 +20,8 @@ impl PyGcTempDisableGuard {
     ///
     /// The calling thread holds the GIL, here and where the guard is dropped.
     pub(crate) unsafe fn new() -> Self {
-        // PyGC_Disable() returns the previous state (1 if enabled, 0 if
-        // disabled).
         // SAFETY: the caller holds the GIL. It only sets the interpreter's
-        // GC state flag.
+        // GC state flag, and returns the previous one.
         let was_enabled = unsafe { pyo3::ffi::PyGC_Disable() };
         Self {
             was_enabled,
@@ -42,7 +32,6 @@ impl PyGcTempDisableGuard {
 
 impl Drop for PyGcTempDisableGuard {
     fn drop(&mut self) {
-        // Only re-enable if it was previously enabled.
         if self.was_enabled != 0 {
             // SAFETY: the creator holds the GIL where the guard is dropped (see
             // `new`). It only sets the flag; it does not start a collection.

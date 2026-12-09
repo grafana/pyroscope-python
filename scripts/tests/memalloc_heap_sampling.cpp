@@ -1,8 +1,8 @@
 // Reference values for the heap sampler tests in rust/src/memory/random.rs and
 // rust/src/memory/heap.rs: libstdc++'s std::minstd_rand,
 // std::generate_canonical<double, 53> and std::exponential_distribution<double>,
-// used the way dd's heap tracker (_memalloc_heap.cpp) uses them, plus dd's
-// count formulas. It prints the Rust module the tests compare against.
+// used the way the heap tracker uses them, plus its count formulas. It prints
+// the Rust module the tests compare against.
 //
 // Regenerate with g++ and libstdc++ (not clang and libc++) on x86-64, without
 // -march (no FMA, like the wheel builds), from the repository root:
@@ -16,7 +16,7 @@
 #include <cstring>
 #include <random>
 
-// dd's heap_tracker_t::next_sample_size_no_cpython, verbatim but for `this`.
+// next_sample_size_no_cpython (heap.rs).
 static uint32_t
 next_sample_size(std::minstd_rand& rng, uint32_t sample_size)
 {
@@ -28,14 +28,14 @@ next_sample_size(std::minstd_rand& rng, uint32_t sample_size)
     return static_cast<uint32_t>(draw);
 }
 
-// dd's heap_tracker_t constructor seeds its engine with this.
+// The seed of a heap tracker's engine (HeapTracker::new).
 static uint32_t
-dd_seed(uint32_t sample_size)
+engine_seed(uint32_t sample_size)
 {
     return sample_size != 0U ? sample_size : 0x9e3779b9U; // 2^32 / phi (golden ratio)
 }
 
-// dd's heap count (memalloc_heap_track_invokes_cpython), verbatim.
+// heap_count (heap.rs).
 static int64_t
 heap_count(size_t size, uint64_t sample_size)
 {
@@ -45,7 +45,7 @@ heap_count(size_t size, uint64_t sample_size)
     return static_cast<int64_t>(1.0 / p);
 }
 
-// dd's allocation count (traceback_t::init_sample), verbatim.
+// alloc_count (traceback.rs).
 static size_t
 alloc_count(size_t size, size_t weighted_size)
 {
@@ -138,11 +138,11 @@ main()
     }
     std::printf("];\n\n");
 
-    std::printf("// exponential_distribution<double>(1 / (sample_size + 1)) of minstd_rand(dd_seed(sample_size)), as "
-                "f64 bits.\n");
+    std::printf("// exponential_distribution<double>(1 / (sample_size + 1)) of minstd_rand(engine_seed(sample_size)), "
+                "as f64 bits.\n");
     std::printf("pub(super) const EXPONENTIAL: &[(u32, [u64; %d])] = &[\n", N);
     for (uint32_t sample_size : { 0U, 1024U, 524288U, 4294967295U }) {
-        std::minstd_rand rng(dd_seed(sample_size));
+        std::minstd_rand rng(engine_seed(sample_size));
         std::exponential_distribution<double> dist(1.0 / (static_cast<double>(sample_size) + 1.0));
         std::printf("    (%u, [", sample_size);
         for (int i = 0; i < N; i++) {
@@ -153,8 +153,8 @@ main()
     std::printf("];\n\n");
 
     constexpr int M = 12;
-    std::printf("// dd's sampling targets for a heap tracker of sample_size: the constructor's,\n");
-    std::printf("// then one per reset_sampling_state_no_cpython.\n");
+    std::printf("// The sampling targets of a heap tracker of sample_size: the first, then one per\n");
+    std::printf("// reset_sampling_state_no_cpython.\n");
     std::printf("pub(super) const NEXT_SAMPLE_SIZE: &[(u32, [u32; %d])] = &[\n", M);
     for (uint32_t sample_size : { 0U,
                                   1U,
@@ -169,7 +169,7 @@ main()
                                   2147483647U,
                                   4294967294U,
                                   4294967295U }) {
-        std::minstd_rand rng(dd_seed(sample_size));
+        std::minstd_rand rng(engine_seed(sample_size));
         std::printf("    (%u, [", sample_size);
         for (int i = 0; i < M; i++) {
             std::printf("%s%u", i ? ", " : "", next_sample_size(rng, sample_size));
@@ -178,7 +178,7 @@ main()
     }
     std::printf("];\n\n");
 
-    std::printf("// dd's heap count: (size, sample_size, count).\n");
+    std::printf("// heap_count: (size, sample_size, count).\n");
     std::printf("pub(super) const HEAP_COUNT: &[(usize, u64, i64)] = &[\n");
     const uint64_t heap_cases[][2] = {
         { 0, 524288 },          { 1, 524288 },       { 48, 32768 },         { 100, 1024 },
@@ -194,7 +194,7 @@ main()
     }
     std::printf("];\n\n");
 
-    std::printf("// dd's allocation count: (size, weighted_size, count).\n");
+    std::printf("// alloc_count: (size, weighted_size, count).\n");
     std::printf("pub(super) const ALLOC_COUNT: &[(usize, usize, usize)] = &[\n");
     const uint64_t alloc_cases[][2] = {
         { 0, 0 }, { 0, 100 }, { 48, 4096 }, { 100, 100 }, { 100, 1000 }, { 4096, 524288 }, { 3, 1000000007 },

@@ -1,35 +1,25 @@
-//! Allocation-free line number resolution from CPython's `co_linetable`.
+//! Line numbers from CPython's PEP 657 location table (`co_linetable`, see
+//! `Objects/locations.md` in CPython).
 //!
-//! Port of dd's `profiling_helpers/linetable_parser.h` (`DataDog::parse_linetable`,
-//! `read_varint`, `read_signed_varint`). This is pure byte parsing: no Python API
-//! calls, no allocation, which makes it safe inside the allocator hook. The caller
-//! gets the table bytes and `lasti` from the code object and the frame
-//! (`frame::memalloc_get_lineno`).
-//!
-//! Only the 3.11+ branch is ported, the PEP 657 location table
-//! (`Objects/locations.md` in CPython): the build rejects older interpreters, so
-//! dd's 3.10 (PEP 626) and 3.9 (`co_lnotab`) branches would be dead code.
-//!
-//! Like dd, the parser trusts the table's framing (it does not check the
-//! entry-start bit) and never reads out of bounds, whatever the bytes are.
+//! Pure byte parsing, without Python API calls or allocation, so it can run
+//! inside the allocator hooks. The parser trusts the table's framing (it does
+//! not check the entry-start bit) and never reads out of bounds, whatever the
+//! bytes are.
 
-/// dd's `read_varint`: reads the unsigned varint whose first byte follows `table[*i]`,
-/// leaving `*i` at its last byte. Returns 0, without reading, at the end of the table.
+/// Reads the unsigned varint whose first byte follows `table[*i]`, leaving `*i`
+/// at its last byte. Returns 0, without reading, at the end of the table.
 ///
-/// Inlined, as dd's header functions are (GCC inlines them into the parser), so
-/// that `*i` stays in a register. `get` instead of indexing: dd's guard (`*i <
-/// len - 1` before each read) is the bounds check.
+/// Always inlined, so that `*i` stays in a register.
 #[inline(always)]
 fn read_varint(table: &[u8], i: &mut usize) -> u32 {
-    // The index of the byte to read. *i < table.len() <= isize::MAX, so this
-    // does not overflow.
+    // *i < table.len() <= isize::MAX, so this does not overflow.
     let mut j = *i + 1;
     let Some(&first) = table.get(j) else {
         return 0;
     };
 
-    // Accumulate in 64 bits in case the data we read is malformed, a 32 bit
-    // accumulator could overflow on the << shift before we check for overflow.
+    // 64 bits, so that a malformed varint cannot overflow the shift before
+    // the check below.
     let mut val = u64::from(first & 63);
     let mut byte = first;
     let mut shift: u32 = 0;
@@ -40,9 +30,7 @@ fn read_varint(table: &[u8], i: &mut usize) -> u32 {
         shift += 6;
 
         if shift >= 32 {
-            // Bail out on over-large varints from malformed input; advance i
-            // past remaining continuation bytes to leave it in a consistent
-            // state, even though callers don't rely on the value of i or reuse it.
+            // Malformed: skip the remaining continuation bytes, and give 0.
             while j + 1 < table.len() && table[j] & 64 != 0 {
                 j += 1;
             }
@@ -57,15 +45,14 @@ fn read_varint(table: &[u8], i: &mut usize) -> u32 {
     }
     *i = j;
 
-    // shift stays below 32, so val holds at most 36 significant bits.
-    // Keep the low 32 bits for zigzag decoding; parse_linetable clamps the
-    // final resolved line. Clamping to INT_MAX here would turn a valid
-    // unsigned encoding of a large positive delta into an odd value and
-    // decode it as a large negative line.
+    // val has at most 36 significant bits. Keep the low 32 for zigzag
+    // decoding: clamping to INT_MAX here would turn a large positive delta
+    // into an odd value, i.e. a large negative one. parse_linetable clamps
+    // the resolved line.
     val as u32
 }
 
-/// dd's `read_signed_varint`: zigzag decoding of [`read_varint`].
+/// Zigzag decoding of [`read_varint`].
 #[inline(always)]
 fn read_signed_varint(table: &[u8], i: &mut usize) -> i32 {
     let val = read_varint(table, i);
@@ -74,22 +61,16 @@ fn read_signed_varint(table: &[u8], i: &mut usize) -> i32 {
     if val & 1 != 0 { -magnitude } else { magnitude }
 }
 
-/// dd's `parse_linetable`: the line number of the code unit at `lasti`.
+/// The line number of the code unit at `lasti` (in `_Py_CODEUNIT` units) of a
+/// code object with location table `table` and `co_firstlineno`
+/// `firstlineno`.
 ///
-/// - `table`: the raw bytes of `co_linetable` (PEP 657 location table).
-/// - `lasti`: last instruction index, in `_Py_CODEUNIT` units, matching the
-///   table's bytecode counter.
-/// - `firstlineno`: `co_firstlineno` of the code object.
+/// Returns 0 if the line cannot be determined. A negative `lasti` (a frame that
+/// has not started yet) gives `firstlineno`, an entry without location info
+/// keeps the previous line, and a `lasti` past the table gets the last line.
 ///
-/// Returns the resolved line number, or 0 if it cannot be determined. A negative
-/// `lasti` (a frame that has not started yet) resolves to `firstlineno`. An entry
-/// without location info keeps the previous line, and a `lasti` past the table
-/// gets the last line.
-///
-/// Not inlined into the frame walk, where GCC inlines dd's: inlined, the
-/// walk and the parser executed about 2% more instructions per frame
-/// (callgrind, CPython 3.13), and whether the inliner did it depended on
-/// unrelated code.
+/// Not inlined: inlined into the frame walk, the two executed about 2% more
+/// instructions per frame (callgrind, CPython 3.13).
 #[inline(never)]
 pub(crate) fn parse_linetable(table: &[u8], lasti: i32, firstlineno: i32) -> i32 {
     if lasti < 0 {
@@ -97,17 +78,14 @@ pub(crate) fn parse_linetable(table: &[u8], lasti: i32, firstlineno: i32) -> i32
     }
     let lasti = lasti as usize;
 
-    // Accumulate in a signed 64-bit value in case the data we read is malformed, a 32 bit
-    // accumulator could overflow on the << shift before we check for overflow.
-    // Plain additions, as in dd, cannot overflow it: every entry advances bc by
-    // at least 1 and the loop stops once bc passes lasti, so at most lasti + 1
-    // <= 2^31 deltas are added, each of magnitude below 2^31. For the same
-    // reason bc stays below lasti + 9.
+    // Plain additions cannot overflow the i64: every entry advances bc by at
+    // least 1 and the loop stops once bc passes lasti, so at most lasti + 1 <=
+    // 2^31 deltas are added, each below 2^31 in magnitude. bc stays below
+    // lasti + 9.
     let mut lineno = i64::from(firstlineno);
 
     // Each entry byte: bits[2:0] = (codeunit_delta - 1), bits[6:3] = info code.
-    // dd's `i < len - n` tests are `i + n < len` on the unsigned index: i <
-    // len, so the sum does not overflow.
+    // i < len, so `i + n` does not overflow.
     let len = table.len();
     let mut i: usize = 0;
     let mut bc: usize = 0;
@@ -328,9 +306,10 @@ mod tests {
                     .iter()
                     .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                     .collect();
-                // dd keeps the running line across entries without location info,
-                // where co_positions() reports None: the previous mapped line, or
-                // co_firstlineno before the first one (CPython's computed_line).
+                // The parser keeps the running line across entries without
+                // location info, where co_positions() reports None: the previous
+                // mapped line, or co_firstlineno before the first one (CPython's
+                // computed_line).
                 let mut computed = firstlineno;
                 for (lasti, line) in fields[3].split(',').enumerate() {
                     let expected = match line {
