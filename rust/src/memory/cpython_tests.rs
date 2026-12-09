@@ -439,7 +439,7 @@ fn heap_track(ptr: usize, size: usize) {
     // SAFETY: the GIL is held, as in the allocator hooks. The tracker never
     // dereferences the address.
     unsafe {
-        heap::memalloc_heap_track_invokes_cpython(
+        heap::memalloc_heap_track(
             128,
             ptr as *mut c_void,
             size,
@@ -572,9 +572,6 @@ fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
     let sized = heap_stack("sized", 8);
     Python::attach(|py| {
         let module = heap_module(py);
-        let gc = py.import("gc").unwrap();
-        let gc_enabled = || -> bool { gc.call_method0("isenabled").unwrap().extract().unwrap() };
-        let gc_was_enabled = gc_enabled();
         assert!(heap::memalloc_heap_tracker_init_no_cpython(py, 1024));
         // 100-byte allocations: the first reaches the first target (77),
         // the second the next (10), then three make 300 >= 284 and nine
@@ -641,9 +638,6 @@ fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
             vec![(sized.clone(), vec![0, 0, 4 * heap_count, 1700])]
         );
         heap::memalloc_heap_tracker_deinit_no_cpython(py);
-        // The GC (disabled during traceback collection before 3.12) is back
-        // to its state.
-        assert_eq!(gc_enabled(), gc_was_enabled);
     });
 }
 

@@ -6,14 +6,6 @@
 mod alloc;
 #[cfg(all(test, not(miri)))]
 mod cpython_tests;
-#[cfg_attr(
-    Py_3_12,
-    allow(
-        dead_code,
-        reason = "the heap tracker only disables the GC before 3.12"
-    )
-)]
-mod gc_guard;
 mod gil_cell;
 mod heap;
 mod random;

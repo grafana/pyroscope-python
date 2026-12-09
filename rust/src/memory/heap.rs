@@ -18,16 +18,15 @@
 //! # State and critical sections
 //!
 //! [`HEAP_TRACKER`] is a [`GilCell`]: the profiled GIL protects it (see
-//! [`super::gil_cell`]), with no lock on the hot path. Functions are named
-//! after whether they may call into CPython: `_no_cpython` work runs inside
-//! [`GilCell::with`] critical sections, and `_invokes_cpython` work runs while
-//! no reference into the tracker exists. The sampled path
-//! ([`memalloc_heap_track_sampled_invokes_cpython`]) takes the tracker in three
-//! short sections, collects the traceback (and on 3.11 disables the GC)
-//! between them, and looks the tracker up again afterwards. Traceback
-//! collection reads frames directly, and exporting only takes the string table
-//! and profile builder locks; Rust allocates with libc `malloc`, which does not
-//! call the hooks.
+//! [`super::gil_cell`]), with no lock on the hot path. The `_no_cpython`
+//! functions make no CPython call, and run inside [`GilCell::with`] critical
+//! sections. The sampled path ([`memalloc_heap_track_sampled`]) takes the
+//! tracker in three short sections, collects the traceback between them,
+//! without a reference into the tracker, and looks the tracker up again
+//! afterwards. Nothing on that path calls into CPython apart from reading the
+//! thread state: traceback collection reads frames with plain loads, and
+//! exporting only takes the string table and profile builder locks; Rust
+//! allocates with libc `malloc`, which does not call the hooks.
 //!
 //! # Stale entries
 //!
@@ -130,8 +129,7 @@ impl HeapTracker {
     /// Returns the bytes allocated since the last sample, including this
     /// allocation, if we should.
     ///
-    /// Inlined into the allocator hooks (see
-    /// [`memalloc_heap_track_invokes_cpython`]).
+    /// Inlined into the allocator hooks (see [`memalloc_heap_track`]).
     #[inline(always)]
     pub(crate) fn should_sample_no_cpython(&mut self, size: usize) -> Option<u64> {
         self.allocated_memory = self.allocated_memory.wrapping_add(size as u64);
@@ -188,8 +186,7 @@ impl HeapTracker {
     }
 
     /// A traceback from the pool, if any. The caller initialises it (or a new
-    /// one) with [`with_alloc_data_invokes_cpython`] outside the critical
-    /// section.
+    /// one) with [`with_alloc_data`] outside the critical section.
     pub(crate) fn pool_get_no_cpython(&mut self) -> Option<Box<Traceback>> {
         self.pool.pop()
     }
@@ -304,7 +301,7 @@ fn next_sample_size_no_cpython(rng: &mut MinstdRand, sample_size: u32) -> u32 {
 ///
 /// The calling thread holds the GIL, `tstate` is its attached thread state,
 /// and no reference into [`HEAP_TRACKER`] is alive.
-unsafe fn with_alloc_data_invokes_cpython(
+unsafe fn with_alloc_data(
     pooled: Option<Box<Traceback>>,
     size: usize,
     weighted_size: usize,
@@ -488,9 +485,9 @@ pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
 /// Reports an allocation to the heap tracker, which samples it or not.
 ///
 /// Only the decision is inlined into the allocator hooks. The sampled path,
-/// [`memalloc_heap_track_sampled_invokes_cpython`], is out of line, so that an
-/// allocation that is not sampled (nearly all of them) does not pay for its
-/// prologue and epilogue.
+/// [`memalloc_heap_track_sampled`], is out of line, so that an allocation that
+/// is not sampled (nearly all of them) does not pay for its prologue and
+/// epilogue.
 ///
 /// # Safety
 ///
@@ -498,7 +495,7 @@ pub(crate) unsafe fn memalloc_heap_untrack_no_cpython(ptr: *mut c_void) {
 /// [`super::alloc`]), and no reference into GIL-protected state of the memory
 /// profiler is alive (this may collect a traceback).
 #[inline(always)]
-pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
+pub(crate) unsafe fn memalloc_heap_track(
     max_nframe: u16,
     ptr: *mut c_void,
     size: usize,
@@ -514,26 +511,19 @@ pub(crate) unsafe fn memalloc_heap_track_invokes_cpython(
 
     // SAFETY: the caller's contract; the tracker is not borrowed.
     unsafe {
-        memalloc_heap_track_sampled_invokes_cpython(
-            max_nframe,
-            ptr,
-            size,
-            domain,
-            allocated_memory_val,
-        );
+        memalloc_heap_track_sampled(max_nframe, ptr, size, domain, allocated_memory_val);
     }
 }
 
-/// The sampled path of [`memalloc_heap_track_invokes_cpython`]:
-/// `allocated_memory_val` is the weight that `should_sample_no_cpython`
-/// returned.
+/// The sampled path of [`memalloc_heap_track`]: `allocated_memory_val` is the
+/// weight that `should_sample_no_cpython` returned.
 ///
 /// # Safety
 ///
-/// As for [`memalloc_heap_track_invokes_cpython`].
+/// As for [`memalloc_heap_track`].
 #[cold]
 #[inline(never)]
-unsafe fn memalloc_heap_track_sampled_invokes_cpython(
+unsafe fn memalloc_heap_track_sampled(
     max_nframe: u16,
     ptr: *mut c_void,
     size: usize,
@@ -548,10 +538,12 @@ unsafe fn memalloc_heap_track_sampled_invokes_cpython(
     // already pass such a thread through (see super::alloc). On 3.11 they do
     // not check, to keep the call off the hot path, and a caller that breaks
     // the GIL contract while no thread holds the GIL gets here, e.g.
-    // PyObject_Malloc through ctypes, which releases the GIL; PyGC_Disable
-    // below would dereference the NULL thread state. This does not make such
-    // a caller safe (its tracker accesses are unsynchronized); it keeps a
-    // usually harmless contract violation from becoming a crash. (3.11's
+    // PyObject_Malloc through ctypes, which releases the GIL. Without a thread
+    // state there is nothing to walk (unwind_thread_state returns
+    // NoThreadState for NULL, and the sample would be a `<no Python frames>`
+    // placeholder), and the caller does not hold the GIL, so the rest of this
+    // path must not touch the tracker. This does not make the caller safe: the
+    // sampling decision already touched the tracker without the GIL. (3.11's
     // thread state is the GIL holder's, so a caller that runs while another
     // thread holds the GIL is not caught.)
     //
@@ -569,16 +561,9 @@ unsafe fn memalloc_heap_track_sampled_invokes_cpython(
         return;
     };
 
-    // Before 3.12 an allocation can run the GC inline (3.12+ only sets a flag
-    // for the interpreter's next safe point). A collection while a sample is
-    // taken runs Python code, can release the GIL, and can visit a structure
-    // whose realloc has not returned yet (a use-after-free). The walk does not
-    // allocate through Python, but the GC stays disabled while the sample is
-    // taken, as a cheap safeguard: it only toggles a flag. The guard is
-    // dropped after the sample is added, before the reentrancy guard.
-    #[cfg(not(Py_3_12))]
-    // SAFETY: the GIL is held here and where the guard is dropped.
-    let _gc_guard = unsafe { super::gc_guard::PyGcTempDisableGuard::new() };
+    // Nothing below allocates a Python object, and nothing may: before 3.12
+    // such an allocation can run a garbage collection inline, which runs
+    // Python code and can release the GIL in the middle of the sample.
 
     // The bytes allocated since the last sample, this one included (see the
     // module docs).
@@ -592,9 +577,8 @@ unsafe fn memalloc_heap_track_sampled_invokes_cpython(
 
     // SAFETY: the GIL is held, tstate is the calling thread's, and the
     // tracker is not borrowed.
-    let mut tb = unsafe {
-        with_alloc_data_invokes_cpython(pooled, size, weighted_size, max_nframe, domain, tstate)
-    };
+    let mut tb =
+        unsafe { with_alloc_data(pooled, size, weighted_size, max_nframe, domain, tstate) };
 
     // Export allocation sample right away to avoid holding it.
     tb.sample.export_sample();

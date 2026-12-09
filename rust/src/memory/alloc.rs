@@ -75,9 +75,7 @@
 //! arrays, `bytearray` buffers from Python 3.13, and other C-level buffers.
 //! They are only installed from Python 3.12: earlier versions run the GC
 //! inline during allocation, which can use-after-free through the MEM realloc
-//! path. (The OBJ hooks disable the GC while they sample, see
-//! `heap::memalloc_heap_track_sampled_invokes_cpython`.) On Python 3.11,
-//! `enable_mem_domain` has no effect.
+//! path. On Python 3.11, `enable_mem_domain` has no effect.
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -216,7 +214,7 @@ impl MemallocContext {
         // SAFETY: the GIL is held; the closure only copies the value.
         let max_nframe = unsafe { self.max_nframe.with(|max_nframe| *max_nframe) };
         // SAFETY: the GIL is held, and no GIL-protected state is borrowed.
-        unsafe { heap::memalloc_heap_track_invokes_cpython(max_nframe, ptr, size, self.domain) };
+        unsafe { heap::memalloc_heap_track(max_nframe, ptr, size, self.domain) };
     }
 
     /// The allocator that installs this context's hooks.
@@ -892,7 +890,7 @@ def track_site(size):
     /// address, without an allocation.
     #[pyfunction]
     fn track(size: usize) {
-        unsafe { heap::memalloc_heap_track_invokes_cpython(128, ptr::dangling_mut(), size, OBJ) };
+        unsafe { heap::memalloc_heap_track(128, ptr::dangling_mut(), size, OBJ) };
     }
 
     /// The module of the call sites. Created before the profiler starts: the
@@ -1582,11 +1580,10 @@ for _ in range(20000):
 
     /// From Python 3.12, the hooks of a thread without a thread state pass
     /// the call through without touching the profiler's state (the hooks of
-    /// 3.11 only skip the sample, see
-    /// `heap::memalloc_heap_track_sampled_invokes_cpython`). Such a call
-    /// breaks the contract of the OBJ domain; CPython's own allocator would
-    /// crash without a thread state, so `fake_*` serve this one from libc.
-    /// Runs in a child process: a regression crashes.
+    /// 3.11 only skip the sample, see `heap::memalloc_heap_track_sampled`).
+    /// Such a call breaks the contract of the OBJ domain; CPython's own
+    /// allocator would crash without a thread state, so `fake_*` serve this
+    /// one from libc. Runs in a child process: a regression crashes.
     #[cfg(Py_3_12)]
     #[test]
     fn hooks_pass_through_threads_without_a_thread_state() {

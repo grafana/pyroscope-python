@@ -15,9 +15,9 @@
 //! another critical section on the same cell: no allocation or free with the
 //! Python allocator, no Python API call that can run Python code or the
 //! garbage collector, no GIL release. That is the `_no_cpython` contract. Work
-//! that may call into CPython (`_invokes_cpython`) runs between critical
-//! sections, without a reference into the cell, and the next section looks the
-//! state up again. Rust allocations go to libc `malloc` (the crate has no
+//! that may call into CPython runs between critical sections, without a
+//! reference into the cell, and the next section looks the state up again.
+//! Rust allocations go to libc `malloc` (the crate has no
 //! `#[global_allocator]`), so they are fine inside a critical section.
 //!
 //! Debug builds assert in [`GilCell::with`] that the GIL is held and that no
