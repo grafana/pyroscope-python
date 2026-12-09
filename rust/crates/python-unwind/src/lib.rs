@@ -1,7 +1,13 @@
 #![no_std]
 
-//! Walks the CPython frame chain of a thread from a signal handler into a caller-provided slice.
-//! No allocation, no locks, no recursion.
+//! Walks the CPython frame chain of a thread into a caller-provided slice. No allocation, no
+//! locks, no recursion.
+//!
+//! The walk reads through a [`Memory`] reader, a type parameter. The Signal profiler walks with
+//! [`Kindasafe`], which recovers reads that fault, from a `SIGPROF` handler. The memory profiler
+//! walks its own thread's chain with the GIL held, with [`Direct`] plain loads, through
+//! [`unwind_thread_state`]. `Direct` does not use kindasafe and does not depend on its fault
+//! handlers: the recovery contract below is that of `Kindasafe` reads.
 //!
 //! The handler records only code object addresses. Names are resolved later on a normal thread
 //! using kindasafe under its recovery and source-borrow preconditions. An address alone does

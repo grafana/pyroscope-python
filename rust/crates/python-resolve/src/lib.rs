@@ -2,11 +2,18 @@
 //! checked against CPython headers; names are copied and line tables are read in place.
 //! No Python API is called on a sampled address and no reference to Python memory is formed.
 //!
-//! Session startup initializes recovery. The application must preserve its handlers and keep
-//! SIGSEGV/SIGBUS unblocked on the resolver thread. Source ranges must not overlap unrelated
-//! live Rust exclusive borrows, including after allocation reuse. These are runtime assumptions,
-//! not properties established by a recorded address or by fault recovery. Type and length checks
-//! reject many stale reads, but torn reads or address reuse can still misattribute a sample.
+//! The resolver reads through a [`Memory`] reader, a type parameter. The Signal profiler resolves
+//! with [`Kindasafe`], as described below. The memory profiler resolves the frames of its own
+//! thread with the GIL held, with [`Direct`] plain loads, which do not depend on kindasafe's fault
+//! handlers; it borrows compact ASCII names in place and skips the checks against stale or torn
+//! memory.
+//!
+//! For `Kindasafe`, session startup initializes recovery. The application must preserve its
+//! handlers and keep SIGSEGV/SIGBUS unblocked on the resolver thread. Source ranges must not
+//! overlap unrelated live Rust exclusive borrows, including after allocation reuse. These are
+//! runtime assumptions, not properties established by a recorded address or by fault recovery.
+//! Type and length checks reject many stale reads, but torn reads or address reuse can still
+//! misattribute a sample.
 
 use pyroscope_python_offsets as layout;
 use std::{
