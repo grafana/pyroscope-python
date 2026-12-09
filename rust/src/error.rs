@@ -15,10 +15,16 @@ pub enum PyroscopeError {
     },
 
     #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
+    Http(#[from] ureq::Error),
 
     #[error(transparent)]
-    ParseError(#[from] url::ParseError),
+    InvalidUri(#[from] ureq::http::uri::InvalidUri),
+
+    #[error(transparent)]
+    InvalidHeaderName(#[from] ureq::http::header::InvalidHeaderName),
+
+    #[error(transparent)]
+    InvalidHeaderValue(#[from] ureq::http::header::InvalidHeaderValue),
 
     #[error(transparent)]
     TimeSource(#[from] std::time::SystemTimeError),
