@@ -5,6 +5,7 @@ pub mod proto;
 mod time_range;
 pub use time_range::TimeRange;
 
+use crate::ffi::FFIInternedString;
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
 // hashbrown's default hasher (foldhash) rather than std's SipHash: the keys
 // are small ids the profilers produce, not attacker-chosen data, and every
@@ -320,11 +321,16 @@ impl StringID {
     }
 }
 
-/// A resolved stack frame: interned function and file names, and the line.
-pub struct InternedFrame {
-    pub function_name: StringID,
-    pub file_name: StringID,
-    pub line: i32,
+impl From<&FFIInternedString> for StringID {
+    fn from(value: &FFIInternedString) -> Self {
+        Self { index: value.index }
+    }
+}
+
+impl From<&StringID> for FFIInternedString {
+    fn from(value: &StringID) -> Self {
+        Self { index: value.index }
+    }
 }
 
 pub struct StringTable {
@@ -424,6 +430,22 @@ impl StringTable {
             let idx = x.index.index as usize;
             dst[idx] = x.str.clone();
         }
+    }
+}
+
+pub mod ffi {
+    use std::ffi::c_int;
+
+    #[repr(C)]
+    pub struct FFIFrame {
+        pub function_name: FFIInternedString,
+        pub file_name: FFIInternedString,
+        pub line: c_int,
+    }
+
+    #[repr(C)]
+    pub struct FFIInternedString {
+        pub index: u32,
     }
 }
 

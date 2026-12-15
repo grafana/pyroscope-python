@@ -1,7 +1,7 @@
 use crate::{
     encode::{
         r#gen::google::Profile,
-        pprof::{FunctionMirror, InternedFrame, PProfBuilder, PySpyProfile, StringTable},
+        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, StringTable, ffi::FFIFrame},
     },
     error::{PyroscopeError, Result},
     pyspy_backend::Reporter,
@@ -122,9 +122,9 @@ impl ProfileBuffer {
             }
             self.drop_name.clear();
             write!(&mut self.drop_name, "[dropped: {reason}]").unwrap();
-            let frame = InternedFrame {
-                function_name: self.strings.add(&self.drop_name),
-                file_name: self.strings.add(""),
+            let frame = FFIFrame {
+                function_name: (&self.strings.add(&self.drop_name)).into(),
+                file_name: (&self.strings.add("")).into(),
                 line: 0,
             };
             add_sample(&mut self.builder, &[frame], count);
@@ -159,13 +159,13 @@ impl ProfileBuffer {
     }
 }
 
-fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[InternedFrame], count: usize) {
+fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[FFIFrame], count: usize) {
     builder.add_sample(
         frames.iter().map(|frame| {
             (
                 FunctionMirror {
-                    name: frame.function_name,
-                    filename: frame.file_name,
+                    name: (&frame.function_name).into(),
+                    filename: (&frame.file_name).into(),
                 },
                 i64::from(frame.line.max(0)),
             )
@@ -296,7 +296,7 @@ pub(crate) mod tests {
 
     #[cfg(not(miri))]
     pub(crate) fn profile_for_resolved_stack(
-        frames: &[InternedFrame],
+        frames: &[FFIFrame],
         strings: StringTable,
         counts: &[usize],
     ) -> Profile {
@@ -348,14 +348,14 @@ pub(crate) mod tests {
     fn drop_reasons_are_single_frame_pprof_samples_with_exact_weights() {
         let mut buffer = ProfileBuffer::new();
         let frames = [
-            InternedFrame {
-                function_name: buffer.strings.add("work"),
-                file_name: buffer.strings.add("workload.py"),
+            FFIFrame {
+                function_name: (&buffer.strings.add("work")).into(),
+                file_name: (&buffer.strings.add("workload.py")).into(),
                 line: 20,
             },
-            InternedFrame {
-                function_name: buffer.strings.add("main"),
-                file_name: buffer.strings.add("workload.py"),
+            FFIFrame {
+                function_name: (&buffer.strings.add("main")).into(),
+                file_name: (&buffer.strings.add("workload.py")).into(),
                 line: 10,
             },
         ];
@@ -472,14 +472,14 @@ pub(crate) mod tests {
             let name = buffer.strings.add("work");
             let root = buffer.strings.add("main");
             let mut stack = [
-                InternedFrame {
-                    function_name: name,
-                    file_name: filename,
+                FFIFrame {
+                    function_name: (&name).into(),
+                    file_name: (&filename).into(),
                     line: -1,
                 },
-                InternedFrame {
-                    function_name: root,
-                    file_name: filename,
+                FFIFrame {
+                    function_name: (&root).into(),
+                    file_name: (&filename).into(),
                     line: 10,
                 },
             ];

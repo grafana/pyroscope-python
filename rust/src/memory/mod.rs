@@ -20,7 +20,7 @@ use std::ops::{Deref, DerefMut};
 use prost::Message;
 use pyo3::prelude::*;
 
-use crate::encode::pprof::{FunctionMirror, InternedFrame, MemoryProfile, PProfBuilder};
+use crate::encode::pprof::{FunctionMirror, MemoryProfile, PProfBuilder, ffi::FFIFrame};
 use crate::forksafety::LeakableMutex;
 use crate::utils::TimeRange;
 use traceback::SampleValues;
@@ -94,17 +94,13 @@ fn with_profile_builder(f: impl FnOnce(&mut PProfBuilder<MemoryProfile>)) {
 /// Adds the sample of one traceback to the memory profile `pb`: its frames,
 /// innermost first, and its values in the order of [`MemoryProfile`]'s sample
 /// types (alloc_objects, alloc_space, inuse_objects, inuse_space).
-fn add_sample(
-    pb: &mut PProfBuilder<MemoryProfile>,
-    frames: &[InternedFrame],
-    values: &SampleValues,
-) {
+fn add_sample(pb: &mut PProfBuilder<MemoryProfile>, frames: &[FFIFrame], values: &SampleValues) {
     pb.add_sample(
         frames.iter().map(|frame| {
             (
                 FunctionMirror {
-                    name: frame.function_name,
-                    filename: frame.file_name,
+                    name: (&frame.function_name).into(),
+                    filename: (&frame.file_name).into(),
                 },
                 i64::from(frame.line),
             )

@@ -20,7 +20,7 @@ use pyroscope_python_unwind::{self as unwind, Frame};
 
 use super::gil_cell::GilCell;
 use crate::encode::interner::Interner;
-use crate::encode::pprof::{InternedFrame, MemoryProfile, PProfBuilder, StringID};
+use crate::encode::pprof::{MemoryProfile, PProfBuilder, StringID, ffi::FFIFrame};
 
 /// The maximum number of frames we can collect for a traceback.
 /// Limited by the backend's maximum accepted frame count.
@@ -54,7 +54,7 @@ pub(crate) struct SampleValues {
 
 /// Interned frames, innermost first, and the values of one sampled allocation.
 pub(crate) struct Sample {
-    frames: Vec<InternedFrame>,
+    frames: Vec<FFIFrame>,
     values: SampleValues,
 }
 
@@ -68,9 +68,9 @@ impl Sample {
     }
 
     fn push_frame(&mut self, function_name: StringID, file_name: StringID, line: i32) {
-        self.frames.push(InternedFrame {
-            function_name,
-            file_name,
+        self.frames.push(FFIFrame {
+            function_name: (&function_name).into(),
+            file_name: (&file_name).into(),
             line,
         });
     }
@@ -111,7 +111,7 @@ impl Sample {
     }
 
     #[cfg(all(test, not(miri)))]
-    pub(crate) fn frames(&self) -> &[InternedFrame] {
+    pub(crate) fn frames(&self) -> &[FFIFrame] {
         &self.frames
     }
 
