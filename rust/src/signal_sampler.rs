@@ -5,7 +5,7 @@
 //! freed in the meantime. A tick interrupts one running thread, so only threads on the CPU are
 //! sampled.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::Duration;
 
 use crate::encode::pprof::{StringTable, ffi::FFIFrame};
@@ -93,7 +93,7 @@ pub struct SignalHandlerSession {
     // Dropped after the timer, see the `Drop` impl.
     _handler: SignalHandler,
     buf: Vec<Frame>,
-    resolver: resolve::Resolver<resolve::PYO3Types>,
+    resolver: resolve::Resolver<resolve::PYO3Types, unwind::Kindasafe>,
 }
 
 impl SignalHandlerSession {
@@ -157,11 +157,13 @@ impl SignalHandlerSession {
                 Err(PopError::Empty) => break,
                 Err(PopError::TooSmall { .. }) => unreachable!("buffer fits MAX_FRAMES"),
             };
-            if let Ok(frames) = self
-                .resolver
-                .resolve_stack(&self.buf[..n], metadata.count, strings)
-            {
-                sample(frames, metadata.count);
+            match unsafe { self.resolver.resolve_stack(&self.buf[..n], strings) } {
+                Ok(frames) => sample(frames, metadata.count),
+                Err(_) => {
+                    unwind::METRICS
+                        .resolve_error
+                        .fetch_add(metadata.count, Ordering::Relaxed);
+                }
             }
         }
     }

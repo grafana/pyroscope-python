@@ -15,7 +15,8 @@ use std::{
 };
 
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
-use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
+pub use pyroscope_python_unwind::{Direct, Kindasafe, Memory};
+use pyroscope_python_unwind::{Frame, MAX_FRAMES};
 
 mod lines;
 mod strings;
@@ -70,32 +71,45 @@ impl Types for PYO3Types {
     }
 }
 
-pub struct Resolver<T: Types> {
+pub struct Resolver<T: Types, M: Memory> {
     lines: Lines,
     frames: Vec<FFIFrame>,
     // Allocate bounded decoding storage once, before sampling. Re-reading Python memory
     // on every resolution avoids caching identities of freed or reused objects.
     string_bytes: Vec<u8>,
     text: String,
-    _types: PhantomData<T>,
+    _types: PhantomData<(T, M)>,
 }
 
-impl<T: Types> Resolver<T> {
+impl<T: Types, M: Memory> Resolver<T, M> {
     pub fn new(lines: Lines) -> Self {
+        let checked = |len| if M::CHECKED { len } else { 0 };
         Self {
             lines,
             frames: Vec::with_capacity(MAX_FRAMES),
             // CPython may store every character as UCS4, even for mostly ASCII text.
-            string_bytes: vec![0; strings::MAX_STRING_BYTES],
+            string_bytes: vec![0; checked(strings::MAX_STRING_BYTES)],
             text: String::with_capacity(strings::MAX_STRING_BYTES),
             _types: PhantomData,
         }
     }
 
-    pub fn resolve_stack(
+    #[inline(always)]
+    unsafe fn string(&mut self, code: usize, offset: usize) -> Result<&str, Error> {
+        let address = unsafe { word::<M>(code, offset) }?;
+        if let Some(text) = unsafe { strings::in_place::<M>(address) }? {
+            return Ok(text);
+        }
+        unsafe { strings::read::<T, M>(address, &mut self.string_bytes, &mut self.text) }?;
+        Ok(&self.text)
+    }
+
+    /// # Safety
+    ///
+    /// `M`'s preconditions hold for the frames' code objects and the objects they reference.
+    pub unsafe fn resolve_stack(
         &mut self,
         frames: &[Frame],
-        count: usize,
         strings: &mut StringTable,
     ) -> Result<&[FFIFrame], Error> {
         self.frames.clear();
@@ -104,23 +118,15 @@ impl<T: Types> Resolver<T> {
                 return Err(Error::Length);
             }
             for frame in frames {
-                check_type(frame.code, T::code())?;
-                strings::read::<T>(
-                    word(frame.code, layout::CO_QUALNAME)?,
-                    &mut self.string_bytes,
-                    &mut self.text,
-                )?;
-                let name = strings.add(&self.text);
-                strings::read::<T>(
-                    word(frame.code, layout::CO_FILENAME)?,
-                    &mut self.string_bytes,
-                    &mut self.text,
-                )?;
-                let filename = strings.add(&self.text);
-                let line = lines::resolve::<T>(frame, self.lines).unwrap_or_else(|_| {
-                    LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    -1
-                });
+                unsafe { check_type::<M>(frame.code, T::code()) }?;
+                let name = strings.add(unsafe { self.string(frame.code, layout::CO_QUALNAME) }?);
+                let filename =
+                    strings.add(unsafe { self.string(frame.code, layout::CO_FILENAME) }?);
+                let line =
+                    unsafe { lines::resolve::<T, M>(frame, self.lines) }.unwrap_or_else(|_| {
+                        LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        -1
+                    });
                 self.frames.push(FFIFrame {
                     function_name: (&name).into(),
                     file_name: (&filename).into(),
@@ -130,9 +136,7 @@ impl<T: Types> Resolver<T> {
             Ok(())
         })();
         if let Err(error) = result {
-            // Discard the entire stack, counting its sampling periods once regardless of depth.
             self.frames.clear();
-            METRICS.resolve_error.fetch_add(count, Ordering::Relaxed);
             return Err(error);
         }
         Ok(&self.frames)
@@ -140,49 +144,53 @@ impl<T: Types> Resolver<T> {
 }
 
 #[inline(always)]
-fn check_type(address: usize, expected: usize) -> Result<(), Error> {
-    if address == 0 || word(address, layout::OB_TYPE)? != expected {
+unsafe fn check_type<M: Memory>(address: usize, expected: usize) -> Result<(), Error> {
+    if address == 0 || (M::CHECKED && unsafe { word::<M>(address, layout::OB_TYPE) }? != expected) {
         return Err(Error::ObjectType(address));
     }
     Ok(())
 }
 
 #[inline(always)]
-fn word(address: usize, offset: usize) -> Result<usize, Error> {
-    read_u64(address.wrapping_add(offset)).map(|value| value as usize)
+unsafe fn word<M: Memory>(address: usize, offset: usize) -> Result<usize, Error> {
+    unsafe { read_u64::<M>(address.wrapping_add(offset)) }.map(|value| value as usize)
 }
 
 #[inline(always)]
-fn integer(address: usize, offset: usize) -> Result<i32, Error> {
+unsafe fn integer<M: Memory>(address: usize, offset: usize) -> Result<i32, Error> {
     let addr = address.wrapping_add(offset);
     // SAFETY: recovery and source-borrow assumptions are documented at module level.
     // Read exactly the field width without forming a source reference.
-    unsafe { kindasafe::u32(addr as u64) }
+    unsafe { M::u32(addr) }
         .map(|value| value as i32)
         .map_err(|_| Error::ReadMemory)
 }
 
 #[inline(always)]
-fn read_u64(addr: usize) -> Result<u64, Error> {
+unsafe fn read_u64<M: Memory>(addr: usize) -> Result<u64, Error> {
     // SAFETY: recovery and source-borrow assumptions are documented at module level.
     // No Rust reference to the source is created.
-    unsafe { kindasafe::u64(addr as u64) }.map_err(|_| Error::ReadMemory)
+    unsafe { M::u64(addr) }.map_err(|_| Error::ReadMemory)
 }
 
 #[inline(always)]
-fn copy_bytes(address: usize, len: usize, buffer: &mut [u8]) -> Result<&[u8], Error> {
+unsafe fn copy_bytes<M: Memory>(
+    address: usize,
+    len: usize,
+    buffer: &mut [u8],
+) -> Result<&[u8], Error> {
     let bytes = buffer.get_mut(..len).ok_or(Error::Length)?;
-    read_into(address, bytes)?;
+    unsafe { read_into::<M>(address, bytes) }?;
     Ok(bytes)
 }
 
 #[inline(always)]
-fn read_into(addr: usize, out: &mut [u8]) -> Result<(), Error> {
+unsafe fn read_into<M: Memory>(addr: usize, out: &mut [u8]) -> Result<(), Error> {
     // SAFETY: recovery and source-borrow assumptions are documented at module level.
     // The destination is initialized, exclusively borrowed storage, separate from the source.
     // Address calculations wrap; kindasafe recovers faults from unreadable source addresses.
     // The copy does not form a source reference.
-    unsafe { kindasafe::slice(out, addr as u64) }.map_err(|_| Error::ReadMemory)
+    unsafe { M::copy(out, addr) }.map_err(|_| Error::ReadMemory)
 }
 
 #[cfg(test)]

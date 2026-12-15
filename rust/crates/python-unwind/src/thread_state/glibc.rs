@@ -51,7 +51,7 @@
 //! at, and glibc 2.35 advances a thread only as far as the module it accesses, so threads that
 //! use nothing newer than libpython would be rejected for good.
 
-use crate::{Error, read_usize};
+use crate::{Error, Kindasafe, read_word};
 use core::arch::asm;
 use core::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
@@ -92,13 +92,13 @@ pub fn thread_pointer() -> usize {
 /// Async-signal-safe.
 #[inline(always)]
 pub fn dtv_block(module: usize) -> Result<usize, Error> {
-    let dtv = read_usize(thread_pointer(), TCB_DTV)?;
-    let capacity = read_usize(dtv, DTV_ENTRY.wrapping_neg())?;
+    let dtv = unsafe { read_word::<Kindasafe>(thread_pointer(), TCB_DTV) }?;
+    let capacity = unsafe { read_word::<Kindasafe>(dtv, DTV_ENTRY.wrapping_neg()) }?;
     if module > capacity {
         return Err(Error::NoThreadState);
     }
     // Never-used entries are zero, unallocated ones are TLS_DTV_UNALLOCATED.
-    match read_usize(dtv, module.wrapping_mul(DTV_ENTRY))? {
+    match unsafe { read_word::<Kindasafe>(dtv, module.wrapping_mul(DTV_ENTRY)) }? {
         0 | usize::MAX => Err(Error::NoThreadState),
         block => Ok(block),
     }
@@ -116,8 +116,13 @@ impl Location {
     #[inline(always)]
     pub fn read(self) -> Result<usize, Error> {
         match self {
-            Location::Fixed { offset } => read_usize(thread_pointer(), offset as usize),
-            Location::Dtv { module, offset } => read_usize(dtv_block(module)?, offset),
+            Location::Fixed { offset } => unsafe {
+                read_word::<Kindasafe>(thread_pointer(), offset as usize)
+            },
+            Location::Dtv { module, offset } => {
+                let block = dtv_block(module)?;
+                unsafe { read_word::<Kindasafe>(block, offset) }
+            }
         }
     }
 }
@@ -194,7 +199,7 @@ pub fn current() -> usize {
 
 #[inline(always)]
 fn bound_to_this_thread(tstate: usize) -> bool {
-    let thread_id = read_usize(tstate, crate::layout::THREAD_ID);
+    let thread_id = unsafe { read_word::<Kindasafe>(tstate, crate::layout::THREAD_ID) };
     // SAFETY: pthread_self only reads the thread pointer.
     thread_id == Ok(unsafe { libc::pthread_self() } as usize)
 }
