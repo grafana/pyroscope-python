@@ -38,6 +38,7 @@ def configure(
     cpu_enabled=True,
     cpu_implementation=ProfilerImplementation.PySpy,
     signal_timer=SignalTimer.CTimer if sys.platform == "linux" else SignalTimer.ITimer,
+    signal_buffer_size=None,
 ):
     if app_name is not None:
         warnings.warn(
@@ -78,6 +79,7 @@ def configure(
         cpu_enabled,
         cpu_implementation,
         signal_timer,
+        signal_buffer_size,
     )
 
 

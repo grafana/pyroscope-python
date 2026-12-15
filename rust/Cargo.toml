@@ -38,7 +38,6 @@ anyhow = "1"
 kindasafe_init.workspace = true
 pyroscope-python-thread-state = { path = "crates/python-thread-state" }
 pyroscope-python-unwind = { path = "crates/python-unwind" }
-pyroscope-ringbuffer = { path = "crates/ringbuffer" }
 pyroscope-signal-timer = { path = "crates/signal-timer" }
 py-spy = { path = "../py-spy", default-features = false }
 pretty_env_logger = "0.5"

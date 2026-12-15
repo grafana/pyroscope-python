@@ -162,6 +162,7 @@ fn initialize_agent(
     cpu_enabled: bool,
     cpu_implementation: ProfilerImplementation,
     signal_timer: SignalTimer,
+    signal_buffer_size: Option<usize>,
 ) -> bool {
     if !cpu_enabled && !mem_enabled {
         log::error!(
@@ -193,6 +194,7 @@ fn initialize_agent(
                     sampling_rate: sample_rate,
                     signal_timer: signal_timer.into(),
                     lines: line_no.into(),
+                    buffer_size: signal_buffer_size,
                 },
             })
         });

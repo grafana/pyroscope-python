@@ -1,16 +1,11 @@
 //! Stress tests: many threads writing and reading, and many threads writing from signal handlers.
 
 use crate::{Consumer, PopError, Producer, RingBuffer};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Frame {
-    code: usize,
-    line: u32,
-}
 
 const MAX_LEN: usize = 7;
 
@@ -18,38 +13,37 @@ fn len_of(id: usize) -> usize {
     id % MAX_LEN + 1
 }
 
-fn push(p: &mut Producer<'_, Frame, 64>, id: usize) -> bool {
-    let frames: [Frame; MAX_LEN] = std::array::from_fn(|line| Frame {
-        code: id,
-        line: line as u32,
-    });
-    p.push_slice(&frames[..len_of(id)], ()).is_ok()
+/// Word `i` of record `id`: the id in the high half and `i` in the low half.
+fn word(id: usize, i: usize) -> u64 {
+    ((id as u64) << 32) | i as u64
+}
+
+fn push(p: &mut Producer<'_>, id: usize) -> bool {
+    p.push_with(len_of(id), id as u32, |i| [word(id, i)])
+        .is_ok()
 }
 
 /// Returns the id of a popped record after checking that it is intact.
-fn pop(c: &mut Consumer<'_, Frame, 64>) -> Result<usize, PopError> {
-    let mut buf = [Frame::default(); MAX_LEN];
-    let (len, ()) = c.pop_slice(&mut buf)?;
-    let id = buf[0].code;
+fn pop(c: &mut Consumer<'_>) -> Result<usize, PopError> {
+    let mut buf = [0; MAX_LEN];
+    let (len, metadata) = c.pop_slice(&mut buf)?;
+    let id = metadata as usize;
     assert_eq!(len, len_of(id), "record {id} has a wrong length");
-    for (line, frame) in buf[..len].iter().enumerate() {
-        assert_eq!(
-            *frame,
-            Frame {
-                code: id,
-                line: line as u32
-            },
-            "record {id} is torn"
-        );
+    for (i, &value) in buf[..len].iter().enumerate() {
+        assert_eq!(value, word(id, i), "record {id} is torn");
     }
     Ok(id)
+}
+
+fn ring() -> RingBuffer {
+    RingBuffer::new(64).unwrap()
 }
 
 const PRODUCERS: usize = 4;
 const RECORDS: usize = 50_000;
 const TOTAL: usize = PRODUCERS * RECORDS;
 
-fn produce_all(rb: &'static RingBuffer<Frame, 64>) -> Vec<std::thread::JoinHandle<()>> {
+fn produce_all(rb: &'static RingBuffer) -> Vec<std::thread::JoinHandle<()>> {
     (0..PRODUCERS)
         .map(|producer| {
             std::thread::spawn(move || {
@@ -74,9 +68,9 @@ fn produce_all(rb: &'static RingBuffer<Frame, 64>) -> Vec<std::thread::JoinHandl
 
 #[test]
 fn many_producers_one_consumer_keep_per_producer_order() {
-    static RB: RingBuffer<Frame, 64> = RingBuffer::new();
+    static RB: LazyLock<RingBuffer> = LazyLock::new(ring);
 
-    let producers = produce_all(&RB);
+    let producers = produce_all(LazyLock::force(&RB));
     let mut next = [0usize; PRODUCERS];
     let mut c = RB.consumer().unwrap();
     let deadline = Instant::now() + TIMEOUT;
@@ -104,11 +98,11 @@ fn many_producers_one_consumer_keep_per_producer_order() {
 #[test]
 fn many_producers_many_consumers_deliver_each_record_once() {
     const CONSUMERS: usize = 3;
-    static RB: RingBuffer<Frame, 64> = RingBuffer::new();
+    static RB: LazyLock<RingBuffer> = LazyLock::new(ring);
     static SEEN: [AtomicU8; TOTAL] = [const { AtomicU8::new(0) }; TOTAL];
     static RECEIVED: AtomicUsize = AtomicUsize::new(0);
 
-    let producers = produce_all(&RB);
+    let producers = produce_all(LazyLock::force(&RB));
     let consumers: Vec<_> = (0..CONSUMERS)
         .map(|consumer| {
             std::thread::spawn(move || {
@@ -139,7 +133,7 @@ fn many_producers_many_consumers_deliver_each_record_once() {
 fn many_threads_writing_from_signal_handlers() {
     const THREADS: usize = 4;
     const SIGNALS: usize = 20_000;
-    static RB: RingBuffer<Frame, 64> = RingBuffer::new();
+    static RB: LazyLock<RingBuffer> = LazyLock::new(ring);
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     static WRITTEN: AtomicUsize = AtomicUsize::new(0);
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -167,6 +161,8 @@ fn many_threads_writing_from_signal_handlers() {
         }
     }
 
+    // Allocate before the handler can run.
+    LazyLock::force(&RB);
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handler as *const () as usize;
@@ -189,7 +185,7 @@ fn many_threads_writing_from_signal_handlers() {
     let mut received = 0;
     let mut c = RB.consumer().unwrap();
     let deadline = Instant::now() + TIMEOUT;
-    let mut drain = |c: &mut Consumer<'_, Frame, 64>| {
+    let mut drain = |c: &mut Consumer<'_>| {
         while let Ok(id) = pop(c) {
             assert_eq!(SEEN[id].fetch_add(1, Ordering::Relaxed), 0, "{id} twice");
             received += 1;
