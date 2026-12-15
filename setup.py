@@ -8,11 +8,6 @@ from setuptools_rust import Binding, RustExtension
 if sys.version_info < (3, 11):
     raise SystemExit("pyroscope-io requires Python 3.11 or newer")
 
-# The memory profiler and the Signal profiler read version-specific CPython
-# internal structs, so the extension must be built for the exact Python the
-# wheel targets. Pass the building interpreter down as Python3_EXECUTABLE:
-# rust/crates/python-offsets/build.rs checks its checked-in struct layouts
-# against that interpreter's headers.
 env = os.environ.copy()
 env.update({"Python3_EXECUTABLE": sys.executable})
 
