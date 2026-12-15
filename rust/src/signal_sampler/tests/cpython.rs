@@ -2,7 +2,8 @@ use pyo3::{exceptions::PyAssertionError, prelude::*, types::PyModule, wrap_pyfun
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 use pyroscope_python_thread_state as thread_state;
-use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
+use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES, SampleMetadata};
+use pyroscope_ringbuffer::PopError;
 use std::{
     ffi::CString,
     sync::atomic::{AtomicUsize, Ordering},
@@ -21,6 +22,17 @@ fn assert_stack(expected: Vec<ExpectedFrame>, count: usize) -> PyResult<usize> {
     let mut buffer = [Frame::default(); MAX_FRAMES];
     let raw = unwind::unwind(&mut buffer)
         .map_err(|error| PyAssertionError::new_err(format!("unwind failed: {error:?}")))?;
+    // The handler publishes the same stack with its period count.
+    let mut record = [Frame::default(); MAX_FRAMES];
+    unwind::handler(SampleMetadata { count });
+    let published = unwind::consumer()
+        .expect("another consumer is active")
+        .pop_slice(&mut record);
+    if published != Ok((raw.len(), SampleMetadata { count })) || record[..raw.len()] != *raw {
+        return Err(PyAssertionError::new_err(format!(
+            "handler published {published:?}: {record:?}\nunwound stack: {raw:?}"
+        )));
+    }
     for mode in [Lines::LastInstruction, Lines::First, Lines::NoLine] {
         let mut strings = StringTable::new();
         let mut resolver = Resolver::<PYO3Types>::new(mode);
@@ -199,6 +211,34 @@ fn thread_state_is_found_only_on_threads_that_have_one() {
         Python::attach(|py| (unwind(), py.detach(unwind))),
         (no_frame, no_frame)
     );
+}
+
+#[test]
+fn handler_counts_a_thread_without_a_thread_state_and_publishes_nothing() {
+    let _guard = crate::signal_sampler::METRICS_LOCK.lock().unwrap();
+    init();
+    let mut consumer = unwind::consumer().unwrap();
+    let mut record = [Frame::default(); MAX_FRAMES];
+    while consumer.pop_slice(&mut record).is_ok() {}
+    unwind::METRICS.take_drop_counts();
+    let drops = || {
+        let counts = unwind::METRICS.take_drop_counts();
+        counts
+            .into_iter()
+            .filter(|(_, count)| *count != 0)
+            .collect::<Vec<_>>()
+    };
+    std::thread::spawn(move || {
+        unwind::handler(SampleMetadata { count: 7 });
+        unwind::handler(SampleMetadata { count: 11 });
+        assert_eq!(drops(), [("no_thread_state", 18)]);
+        // With a thread state the handler walks the chain, which has no Python frame here.
+        Python::attach(|_| unwind::handler(SampleMetadata { count: 13 }));
+        assert_eq!(drops(), [("empty_stack", 13)]);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(consumer.pop_slice(&mut record), Err(PopError::Empty));
 }
 
 #[test]
