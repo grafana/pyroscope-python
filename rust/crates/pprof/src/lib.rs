@@ -8,6 +8,7 @@ pub use time_range::TimeRange;
 use crate::ffi::FFIInternedString;
 use crate::ffi::{FFIFrame, FFISampleValues};
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
+use hashbrown::Equivalent;
 use hashbrown::hash_map::EntryRef;
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -48,8 +49,45 @@ pub struct PProfBuilder<K: ProfileKind> {
     profile: Profile,
     functions: HashMap<FunctionMirror, u64>,
     locations: HashMap<LocationMirror, u64>,
-    ffi_samples: hashbrown::HashMap<Vec<u64>, K::Values>,
+    ffi_samples: hashbrown::HashMap<SampleKey, K::Values>,
     ffi_locations_scratch: Vec<u64>,
+}
+
+/// A string label of a sample, interned in the profile's [`StringTable`].
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
+pub struct StringLabel {
+    pub key: StringID,
+    pub value: StringID,
+}
+
+/// Accumulated samples are keyed by their stack and their labels.
+#[derive(Hash, PartialEq, Eq)]
+struct SampleKey {
+    locations: Vec<u64>,
+    labels: Vec<StringLabel>,
+}
+
+/// Borrowed [`SampleKey`]: looks up an accumulated sample without allocating.
+/// The field types hash like the owned ones.
+#[derive(Hash)]
+struct SampleKeyRef<'a> {
+    locations: &'a [u64],
+    labels: &'a [StringLabel],
+}
+
+impl Equivalent<SampleKey> for SampleKeyRef<'_> {
+    fn equivalent(&self, key: &SampleKey) -> bool {
+        self.locations == key.locations.as_slice() && self.labels == key.labels.as_slice()
+    }
+}
+
+impl From<&SampleKeyRef<'_>> for SampleKey {
+    fn from(key: &SampleKeyRef<'_>) -> Self {
+        SampleKey {
+            locations: key.locations.to_vec(),
+            labels: key.labels.to_vec(),
+        }
+    }
 }
 #[derive(Hash, PartialEq, Eq, Clone)]
 pub struct LocationMirror {
@@ -175,11 +213,20 @@ impl<K: ProfileKind> PProfBuilder<K> {
 
     fn flush_ffi_samples(&mut self) {
         self.profile.sample.reserve(self.ffi_samples.len());
-        for (location_id, value) in self.ffi_samples.drain() {
+        for (key, value) in self.ffi_samples.drain() {
             self.profile.sample.push(Sample {
-                location_id,
+                location_id: key.locations,
                 value: value.as_ref().to_vec(),
-                label: vec![],
+                label: key
+                    .labels
+                    .iter()
+                    .map(|label| Label {
+                        key: label.key.pprof(),
+                        str: label.value.pprof(),
+                        num: 0,
+                        num_unit: 0,
+                    })
+                    .collect(),
             });
         }
     }
@@ -261,6 +308,17 @@ impl<K: ProfileKind> PProfBuilder<K> {
         frames: impl IntoIterator<Item = (FunctionMirror, i64)>,
         sample_values: K::Values,
     ) {
+        self.add_labeled_sample(frames, &[], sample_values);
+    }
+
+    /// Like [`Self::add_sample`], for a sample with string labels. Samples accumulate only
+    /// with samples of the same stack and the same labels in the same order.
+    pub fn add_labeled_sample(
+        &mut self,
+        frames: impl IntoIterator<Item = (FunctionMirror, i64)>,
+        labels: &[StringLabel],
+        sample_values: K::Values,
+    ) {
         let mut location_ids = std::mem::take(&mut self.ffi_locations_scratch);
         location_ids.clear();
         let frames = frames.into_iter();
@@ -270,7 +328,11 @@ impl<K: ProfileKind> PProfBuilder<K> {
             location_ids.push(self.add_location_mirror(LocationMirror { function_id, line }));
         }
 
-        match self.ffi_samples.entry_ref(location_ids.as_slice()) {
+        let key = SampleKeyRef {
+            locations: &location_ids,
+            labels,
+        };
+        match self.ffi_samples.entry_ref(&key) {
             EntryRef::Occupied(mut entry) => {
                 let accumulated = entry.get_mut().as_mut();
                 for (accumulated, value) in accumulated.iter_mut().zip(sample_values.as_ref()) {
@@ -278,7 +340,7 @@ impl<K: ProfileKind> PProfBuilder<K> {
                 }
             }
             EntryRef::Vacant(entry) => {
-                entry.insert_entry_with_key(location_ids.clone(), sample_values);
+                entry.insert_entry_with_key(SampleKey::from(&key), sample_values);
             }
         }
         self.ffi_locations_scratch = location_ids;
@@ -334,7 +396,7 @@ impl PProfBuilder<PySpyProfile> {
     }
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
 pub struct StringID {
     pub index: u32,
 }
@@ -512,7 +574,8 @@ pub mod ffi {
 mod tests {
     use super::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
     use super::{
-        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, StringID, StringTable,
+        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, PySpyProfile, StringID,
+        StringLabel, StringTable,
     };
     use crate::TimeRange;
     use std::time::{Duration, UNIX_EPOCH};
@@ -571,6 +634,93 @@ mod tests {
 
         assert_eq!(builder.profile.sample_type.len(), 4);
         assert_eq!(builder.profile.period, 512 * 1024);
+    }
+
+    #[test]
+    fn samples_accumulate_per_stack_and_label_set() {
+        let mut strings = StringTable::new();
+        let mut builder = PProfBuilder::<PySpyProfile>::new();
+        let stack = |name: &str, strings: &mut StringTable| {
+            let filename = strings.add("app.py");
+            let name = strings.add(name);
+            [
+                (
+                    FunctionMirror {
+                        name,
+                        filename: filename.clone(),
+                    },
+                    20,
+                ),
+                (
+                    FunctionMirror {
+                        name: strings.add("main"),
+                        filename,
+                    },
+                    10,
+                ),
+            ]
+        };
+        let label = |key: &str, value: &str, strings: &mut StringTable| StringLabel {
+            key: strings.add(key),
+            value: strings.add(value),
+        };
+        let a = [
+            label("span_id", "00000000000000aa", &mut strings),
+            label("span_name", "GET /a", &mut strings),
+        ];
+        let b = [label("span_id", "00000000000000bb", &mut strings)];
+        let work = stack("work", &mut strings);
+        let idle = stack("idle", &mut strings);
+        builder.add_labeled_sample(work.clone(), &a, [1]);
+        builder.add_labeled_sample(work.clone(), &b, [2]);
+        builder.add_sample(work.clone(), [4]);
+        builder.add_labeled_sample(work.clone(), &a, [8]);
+        builder.add_labeled_sample(idle.clone(), &a, [16]);
+        builder.add_sample(work, [32]);
+
+        let profile = builder.into_profile(strings);
+        let mut actual: Vec<_> = profile
+            .sample
+            .iter()
+            .map(|sample| {
+                let stack: Vec<_> = sample
+                    .location_id
+                    .iter()
+                    .rev()
+                    .map(|id| {
+                        let line = &profile.location[*id as usize - 1].line[0];
+                        let function = &profile.function[line.function_id as usize - 1];
+                        (
+                            profile.string_table[function.name as usize].as_str(),
+                            line.line,
+                        )
+                    })
+                    .collect();
+                let labels: Vec<_> = sample
+                    .label
+                    .iter()
+                    .map(|label| {
+                        assert_eq!((label.num, label.num_unit), (0, 0));
+                        (
+                            profile.string_table[label.key as usize].as_str(),
+                            profile.string_table[label.str as usize].as_str(),
+                        )
+                    })
+                    .collect();
+                (stack, labels, sample.value.clone())
+            })
+            .collect();
+        actual.sort();
+        let work = vec![("main", 10), ("work", 20)];
+        let a = vec![("span_id", "00000000000000aa"), ("span_name", "GET /a")];
+        let mut expected = vec![
+            (work.clone(), a.clone(), vec![9]),
+            (work.clone(), vec![("span_id", "00000000000000bb")], vec![2]),
+            (work, vec![], vec![36]),
+            (vec![("main", 10), ("idle", 20)], a, vec![16]),
+        ];
+        expected.sort();
+        assert_eq!(actual, expected, "{profile:#?}");
     }
 
     #[test]

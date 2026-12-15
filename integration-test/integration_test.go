@@ -82,6 +82,46 @@ func TestPythonSignalProfilerCTimerOverruns(t *testing.T) {
 	}, 45*time.Second)
 }
 
+func TestPythonSignalProfilerTracingContext(t *testing.T) {
+	skipUnlessPythonSupportsSignal(t)
+	wheelDir := ensureWheel(t)
+	net := dockertest.CreateNetwork(t)
+	pyroscopeURL := startPyroscope(t, net)
+	appName := fmt.Sprintf("pyroscopers.python.test.tracing.%d", time.Now().UnixNano())
+	workload := startPythonTestContainer(t, net, wheelDir, "signal_tracing_workload.py", map[string]string{
+		"PYROSCOPE_APPLICATION_NAME": appName,
+	})
+	// Three threads each burn 3 CPU seconds, two of them in their own span.
+	// A span's samples must be its thread's stack only: a context seen by
+	// another thread would bring that thread's stack into the span's profile.
+	// Allow 20% sampling/timer noise and 10% weight outside the expected stacks.
+	// These function names are the same on CPython 3.11–3.15.
+	for _, span := range []struct{ name, stack string }{
+		{"GET /a", threadStackPrefix + "traced;work_a;burn"},
+		{"GET /b", threadStackPrefix + "traced;work_b;burn"},
+	} {
+		t.Run(span.name, func(t *testing.T) {
+			selector := fmt.Sprintf(`{service_name="%s",span_name="%s"}`, appName, span.name)
+			requireProfileShape(t, workload, pyroscopeURL, cpuProfileTypeID, selector, profileShape{
+				stacks:   []stackShare{{span.stack, 0.90, 1}},
+				minTotal: int64(2400 * time.Millisecond), minCoverage: 0.90,
+			}, 90*time.Second)
+		})
+	}
+	t.Run("all", func(t *testing.T) {
+		selector := fmt.Sprintf(`{service_name="%s"}`, appName)
+		requireProfileShape(t, workload, pyroscopeURL, cpuProfileTypeID, selector, profileShape{
+			stacks: []stackShare{
+				{threadStackPrefix + "traced;work_a;burn", 0.25, 0.42},
+				{threadStackPrefix + "traced;work_b;burn", 0.25, 0.42},
+				{"<module>;main;work_untraced;burn", 0.25, 0.42},
+			},
+			minTotal: int64(7200 * time.Millisecond), minCoverage: 0.90,
+		}, 90*time.Second)
+	})
+	requireContainerExit(t, workload, 0, time.Minute)
+}
+
 func TestPythonSignalProfilerCTimerRawFork(t *testing.T) {
 	skipUnlessPythonSupportsSignal(t)
 	wheelDir := ensureWheel(t)

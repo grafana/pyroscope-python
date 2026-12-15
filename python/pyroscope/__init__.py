@@ -99,6 +99,14 @@ def remove_thread_tag(key, value):
     return lib.remove_thread_tag(key, value)
 
 
+# Tracing context of the Signal CPU profiler: the span the calling thread runs, kept in pthread
+# specifics and read by the SIGPROF handler. Samples taken while it is set carry span_id,
+# span_name and trace_id labels. The PySpy profiler ignores it. See the README.
+register_span_name = lib.register_span_name
+set_tracing_context = lib.set_tracing_context
+clear_tracing_context = lib.clear_tracing_context
+
+
 def runtime_name():
     return sys.implementation.name
 

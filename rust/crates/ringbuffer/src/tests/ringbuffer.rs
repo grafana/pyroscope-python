@@ -42,6 +42,28 @@ fn metadata_stays_with_records_across_wraparound_and_failed_operations() {
 }
 
 #[test]
+fn parts_are_one_record_across_wraparound_and_full_is_all_or_nothing() {
+    let rb = RingBuffer::<usize, 8, usize>::new();
+    let mut producer = rb.producer().unwrap();
+    let mut consumer = rb.consumer().unwrap();
+    for round in 0..20 {
+        let prefix = [round, round + 1];
+        producer
+            .push_parts(&[&prefix, &[], &[7, 8]], round)
+            .unwrap();
+        // Three slots are free: three values and their length slot do not fit.
+        assert_eq!(producer.push_parts(&[&[1, 2], &[3]], 999), Err(Full));
+        producer.push_parts(&[&[], &[9]], round + 100).unwrap();
+        let mut out = [0; 8];
+        assert_eq!(consumer.pop_slice(&mut out), Ok((4, round)));
+        assert_eq!(out[..4], [round, round + 1, 7, 8]);
+        assert_eq!(consumer.pop_slice(&mut out), Ok((1, round + 100)));
+        assert_eq!(out[0], 9);
+        assert_eq!(consumer.pop_slice(&mut out), Err(PopError::Empty));
+    }
+}
+
+#[test]
 fn empty_record() {
     let rb = RingBuffer::<usize, 4>::new();
     let mut p = rb.producer().unwrap();

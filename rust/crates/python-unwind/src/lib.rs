@@ -9,8 +9,10 @@
 //!
 //! Initialize kindasafe recovery and `pyroscope_python_thread_state`, invoke [`handler`] from a
 //! `SIGPROF` callback, and drain with [`consumer`]. Everything the handler runs lives in this
-//! crate; `pyroscope_python_thread_state` holds only the init-time search.
-//! Each record contains the interrupted thread's frames, innermost first, and its sampling-period count.
+//! crate; `pyroscope_python_thread_state` holds only the init-time search. The callback reads only
+//! the sample count and the thread's [`TracingContext`] before calling the handler.
+//! Each record contains the interrupted thread's frames, innermost first, its sampling-period count
+//! and the [`TracingContext`] the signal callback read for it.
 //!
 //! Supports CPython 3.11 to 3.15, default (GIL) build, 64-bit targets. The offsets come from the
 //! checked-in layouts verified against the target CPython headers by `pyroscope-python-offsets`.
@@ -43,7 +45,7 @@ extern crate std;
 pub mod thread_state;
 
 use pyroscope_python_offsets as layout;
-use pyroscope_ringbuffer::{Consumer, RingBuffer};
+use pyroscope_ringbuffer::{PopError, RingBuffer};
 
 pub use layout::{OB_TYPE, PY_VERSION};
 
@@ -101,25 +103,134 @@ pub struct Frame {
     pub instr: usize,
 }
 
+/// The tracing context of the sampled thread when the signal arrived: the span it was running
+/// and that span's trace. The SDK keeps it in pthread specifics and the signal callback reads
+/// it before calling [`handler`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TracingContext {
+    /// W3C span ID. Zero is not a valid span ID and means that the thread had no context.
+    pub span_id: u64,
+    /// Index of the span name in the SDK's span name registry, zero if none.
+    pub span_name: u64,
+    /// W3C trace ID, zero if none.
+    pub trace_id: u128,
+}
+
+impl TracingContext {
+    pub const NONE: TracingContext = TracingContext {
+        span_id: 0,
+        span_name: 0,
+        trace_id: 0,
+    };
+
+    pub fn is_set(&self) -> bool {
+        self.span_id != 0
+    }
+
+    fn encode(&self) -> [Frame; CONTEXT_SLOTS] {
+        [
+            Frame {
+                code: self.span_id as usize,
+                instr: self.span_name as usize,
+            },
+            Frame {
+                code: (self.trace_id >> 64) as usize,
+                instr: self.trace_id as u64 as usize,
+            },
+        ]
+    }
+
+    fn decode(slots: &[Frame]) -> TracingContext {
+        let [span, trace] = slots else {
+            unreachable!("a tracing context takes {CONTEXT_SLOTS} slots");
+        };
+        TracingContext {
+            span_id: span.code as u64,
+            span_name: span.instr as u64,
+            trace_id: (trace.code as u128) << 64 | trace.instr as u128,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleMetadata {
     /// Number of sampling periods represented by this delivery, including overruns.
     pub count: usize,
+    /// The interrupted thread's tracing context, [`TracingContext::NONE`] if it had none.
+    pub context: TracingContext,
 }
+
+/// The ring buffer keeps a record's header in its length slot, so the header stays one word to
+/// keep slots small. A set tracing context travels as [`CONTEXT_SLOTS`] values ahead of the
+/// frames and costs nothing to samples without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header {
+    count: u32,
+    traced: bool,
+}
+
+const _: () = assert!(size_of::<Header>() <= size_of::<usize>());
+// The context is stored in frame words.
+const _: () = assert!(size_of::<usize>() == size_of::<u64>());
+
+/// Frame-sized slots that carry a tracing context.
+const CONTEXT_SLOTS: usize = 2;
+
+/// Maximum number of values in one record: a tracing context and [`MAX_FRAMES`] frames.
+pub const MAX_RECORD: usize = CONTEXT_SLOTS + MAX_FRAMES;
+
+/// Storage for one popped record.
+pub type RecordBuffer = [Frame; MAX_RECORD];
 
 const SLOTS: usize = 1 << 16;
 
-static RECORDS: RingBuffer<Frame, SLOTS, SampleMetadata> = RingBuffer::new();
+static RECORDS: RingBuffer<Frame, SLOTS, Header> = RingBuffer::new();
 
-/// Reads the records the handler wrote. `None` if another consumer is active.
-pub fn consumer() -> Option<Consumer<'static, Frame, SLOTS, SampleMetadata>> {
-    RECORDS.consumer()
+/// Reads the records the handler wrote.
+pub struct Consumer(pyroscope_ringbuffer::Consumer<'static, Frame, SLOTS, Header>);
+
+/// One recorded stack.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sample<'a> {
+    /// The interrupted thread's frames, innermost first.
+    pub frames: &'a [Frame],
+    pub metadata: SampleMetadata,
+}
+
+impl Consumer {
+    /// Copies the next record into `buf`. `None` if there is none.
+    pub fn pop<'a>(&mut self, buf: &'a mut RecordBuffer) -> Option<Sample<'a>> {
+        let (len, header) = match self.0.pop_slice(buf) {
+            Ok(record) => record,
+            Err(PopError::Empty) => return None,
+            Err(PopError::TooSmall { .. }) => unreachable!("records fit MAX_RECORD"),
+        };
+        let (context, frames) = if header.traced {
+            let (context, frames) = buf[..len].split_at(CONTEXT_SLOTS);
+            (TracingContext::decode(context), frames)
+        } else {
+            (TracingContext::NONE, &buf[..len])
+        };
+        Some(Sample {
+            frames,
+            metadata: SampleMetadata {
+                count: header.count as usize,
+                context,
+            },
+        })
+    }
+}
+
+/// `None` if another consumer is active.
+pub fn consumer() -> Option<Consumer> {
+    RECORDS.consumer().map(Consumer)
 }
 
 /// Unwinds the interrupted thread into the ring buffer. Requires successful recovery initialization
 /// and both recovery signals to remain unblocked, as documented by [`unwind`].
 /// `metadata.count` is the number of sampling periods represented by this delivery (including overruns).
 /// Errors and buffer drops retain the same count as a successfully published stack.
+/// A set `metadata.context` is published with the stack.
 pub fn handler(metadata: SampleMetadata) {
     // TODO: consider MaybeUninit for frame storage after measuring the initialization cost.
     let mut frames = [Frame::default(); MAX_FRAMES];
@@ -137,7 +248,14 @@ fn record_stack(frames: &[Frame], metadata: SampleMetadata) {
             .fetch_add(metadata.count, Ordering::Relaxed);
         return;
     };
-    if producer.push_slice(frames, metadata).is_err() {
+    let traced = metadata.context.is_set();
+    let context = metadata.context.encode();
+    let context: &[Frame] = if traced { &context } else { &[] };
+    let header = Header {
+        count: u32::try_from(metadata.count).unwrap_or(u32::MAX),
+        traced,
+    };
+    if producer.push_parts(&[context, frames], header).is_err() {
         METRICS
             .buffer_dropped
             .fetch_add(metadata.count, Ordering::Relaxed);
@@ -443,6 +561,13 @@ mod tests {
         }
     }
 
+    fn untraced(count: usize) -> SampleMetadata {
+        SampleMetadata {
+            count,
+            context: TracingContext::NONE,
+        }
+    }
+
     #[test]
     fn recorded_stacks_and_buffer_drops_preserve_period_counts() {
         let _guard = METRICS_LOCK.lock().unwrap();
@@ -450,30 +575,93 @@ mod tests {
             code: 123,
             instr: 456,
         }; MAX_FRAMES];
-        let mut output = [Frame::default(); MAX_FRAMES];
+        let mut output = [Frame::default(); MAX_RECORD];
         let mut consumer = consumer().unwrap();
 
-        record_stack(&frames, SampleMetadata { count: 17 });
+        record_stack(&frames, untraced(17));
         assert_eq!(
-            consumer.pop_slice(&mut output),
-            Ok((MAX_FRAMES, SampleMetadata { count: 17 }))
+            consumer.pop(&mut output),
+            Some(Sample {
+                frames: &frames,
+                metadata: untraced(17)
+            })
         );
-        assert_eq!(output, frames);
 
         let before = METRICS.contentions.load(Ordering::Relaxed);
         let mut producer = RECORDS.producer().unwrap();
-        record_stack(&frames, SampleMetadata { count: 19 });
+        record_stack(&frames, untraced(19));
         assert_eq!(METRICS.contentions.load(Ordering::Relaxed), before + 19);
 
-        while producer
-            .push_slice(&frames, SampleMetadata { count: 1 })
-            .is_ok()
-        {}
+        let header = Header {
+            count: 1,
+            traced: false,
+        };
+        while producer.push_slice(&frames, header).is_ok() {}
         drop(producer);
         let before = METRICS.buffer_dropped.load(Ordering::Relaxed);
-        record_stack(&frames, SampleMetadata { count: 23 });
+        record_stack(&frames, untraced(23));
         assert_eq!(METRICS.buffer_dropped.load(Ordering::Relaxed), before + 23);
-        while consumer.pop_slice(&mut output).is_ok() {}
+        while consumer.pop(&mut output).is_some() {}
+    }
+
+    #[test]
+    fn tracing_contexts_stay_with_their_stacks_and_cost_slots_only_when_set() {
+        let _guard = METRICS_LOCK.lock().unwrap();
+        let mut output = [Frame::default(); MAX_RECORD];
+        let mut consumer = consumer().unwrap();
+        while consumer.pop(&mut output).is_some() {}
+        let deep = [Frame { code: 1, instr: 2 }; MAX_FRAMES];
+        let shallow = [Frame { code: 3, instr: 4 }, Frame { code: 5, instr: 6 }];
+        let all_bits = TracingContext {
+            span_id: u64::MAX,
+            span_name: u64::MAX - 1,
+            trace_id: u128::MAX - 2,
+        };
+        let halves = TracingContext {
+            span_id: 0x0102_0304_0506_0708,
+            span_name: 7,
+            trace_id: 0x1112_1314_1516_1718_2122_2324_2526_2728,
+        };
+        // A span name or trace ID without a span ID is no context.
+        let no_span = TracingContext {
+            span_id: 0,
+            span_name: 9,
+            trace_id: 10,
+        };
+        let records = [
+            (&deep[..], all_bits, all_bits),
+            (&shallow[..], halves, halves),
+            (&shallow[..], no_span, TracingContext::NONE),
+            (&deep[..], TracingContext::NONE, TracingContext::NONE),
+        ];
+        for (count, &(frames, context, _)) in records.iter().enumerate() {
+            record_stack(frames, SampleMetadata { count, context });
+        }
+        for (count, &(frames, _, context)) in records.iter().enumerate() {
+            assert_eq!(
+                consumer.pop(&mut output),
+                Some(Sample {
+                    frames,
+                    metadata: SampleMetadata { count, context }
+                }),
+                "record {count}"
+            );
+        }
+        assert_eq!(consumer.pop(&mut output), None);
+
+        // Each record takes a length slot, its frames, and the context slots only if traced.
+        let mut fill = |context: TracingContext| {
+            let dropped = METRICS.buffer_dropped.load(Ordering::Relaxed);
+            let mut records = 0;
+            while METRICS.buffer_dropped.load(Ordering::Relaxed) == dropped {
+                record_stack(&deep, SampleMetadata { count: 1, context });
+                records += 1;
+            }
+            while consumer.pop(&mut output).is_some() {}
+            records - 1
+        };
+        assert_eq!(fill(TracingContext::NONE), (SLOTS - 1) / (1 + MAX_FRAMES));
+        assert_eq!(fill(halves), (SLOTS - 1) / (1 + CONTEXT_SLOTS + MAX_FRAMES));
     }
 
     #[test]

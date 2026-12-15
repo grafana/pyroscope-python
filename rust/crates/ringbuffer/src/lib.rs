@@ -97,26 +97,28 @@ pub struct Producer<'a, T: Copy, const N: usize, M: Copy = ()> {
 impl<T: Copy, const N: usize, M: Copy> Producer<'_, T, N, M> {
     /// Publishes `values` as one record. On `Full`, nothing is written.
     pub fn push_slice(&mut self, values: &[T], metadata: M) -> Result<(), Full> {
-        if !self.fits(values.len()) {
+        self.push_parts(&[values], metadata)
+    }
+
+    /// Publishes the concatenation of `parts` as one record, without copying them together
+    /// first. On `Full`, nothing is written.
+    pub fn push_parts(&mut self, parts: &[&[T]], metadata: M) -> Result<(), Full> {
+        let len = parts.iter().map(|part| part.len()).sum();
+        if !self.fits(len) {
             self.tail = self.rb.tail.load(Ordering::Acquire);
-            if !self.fits(values.len()) {
+            if !self.fits(len) {
                 return Err(Full);
             }
         }
-        for (i, &value) in values.iter().enumerate() {
+        for (i, &value) in parts.iter().flat_map(|part| part.iter()).enumerate() {
             let index = self.head.wrapping_add(1).wrapping_add(i);
             // SAFETY: the entire record fits in free slots and we hold the producer lock.
             // The consumer cannot read these slots until the release store below.
             unsafe { (*self.rb.slot(index)).write(Slot::Value(value)) };
         }
         // SAFETY: the length slot is free too; publish only after all values are written.
-        unsafe {
-            (*self.rb.slot(self.head)).write(Slot::Len {
-                len: values.len(),
-                metadata,
-            })
-        };
-        self.head = self.head.wrapping_add(1).wrapping_add(values.len());
+        unsafe { (*self.rb.slot(self.head)).write(Slot::Len { len, metadata }) };
+        self.head = self.head.wrapping_add(1).wrapping_add(len);
         self.rb.head.store(self.head, Ordering::Release);
         Ok(())
     }

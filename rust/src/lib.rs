@@ -4,6 +4,7 @@ mod memory;
 mod pyspy_backend;
 mod signal_backend;
 mod signal_sampler;
+mod tracing_context;
 
 // Re-exports structs
 pub use crate::pyroscope::PyroscopeAgent;
@@ -51,6 +52,7 @@ fn at_fork_after_in_child(py: Python<'_>) -> PyResult<()> {
     // mutexes that may have been held by threads that did not survive the fork.
     memory::postfork_child();
     encode::interner::postfork_child();
+    tracing_context::postfork_child();
     ffikit::stop_profilers(py);
     ffikit::at_fork_after_in_child(py);
     AGENT_RUNNING.store(false, Ordering::Release);
@@ -351,6 +353,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(drop_agent, m)?)?;
     m.add_function(wrap_pyfunction!(add_thread_tag, m)?)?;
     m.add_function(wrap_pyfunction!(remove_thread_tag, m)?)?;
+    m.add_function(wrap_pyfunction!(tracing_context::register_span_name, m)?)?;
+    m.add_function(wrap_pyfunction!(tracing_context::set_tracing_context, m)?)?;
+    m.add_function(wrap_pyfunction!(tracing_context::clear_tracing_context, m)?)?;
     register_fork_handlers(m)?;
     register_atexit_handler(m)?;
     Ok(())
