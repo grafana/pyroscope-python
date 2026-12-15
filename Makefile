@@ -1,6 +1,8 @@
-.PHONY: ffi/python/header
-ffi/python/header:
-	cd rust && cbindgen --config cbindgen.toml --output include/pyroscope_ffi.h
+.DEFAULT_GOAL := help
+
+.PHONY: help
+help:
+	@sed -n 's|^\([a-z][a-z0-9/_-]*\):.*|\1|p' $(firstword $(MAKEFILE_LIST))
 
 .PHONY: linux/amd64
 linux/amd64:

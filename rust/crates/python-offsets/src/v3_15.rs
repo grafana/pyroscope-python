@@ -15,6 +15,7 @@ pub const CO_QUALNAME: usize = 128;
 pub const CO_FIRSTLINENO: usize = 68;
 pub const CO_LINETABLE: usize = 136;
 pub const CO_CODE_ADAPTIVE: usize = 208;
+pub const CODEUNIT_SIZE: usize = 2;
 pub const UNICODE_LENGTH: usize = 16;
 pub const UNICODE_STATE: usize = 32;
 pub const ASCII_SIZE: usize = 40;
