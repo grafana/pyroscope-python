@@ -26,6 +26,20 @@ fn pop_returns_one_record() {
 }
 
 #[test]
+fn peek_keeps_the_record() {
+    let rb = ring(8);
+    let mut p = rb.producer().unwrap();
+    let mut c = rb.consumer().unwrap();
+    assert_eq!(c.peek(), None);
+    p.push_slice(&[1, 2], 7).unwrap();
+    p.push_slice(&[3], 8).unwrap();
+    assert_eq!(c.peek(), Some((2, 7)));
+    assert_eq!(c.peek(), Some((2, 7)));
+    assert_eq!(drain(&mut c), vec![(vec![1, 2], 7), (vec![3], 8)]);
+    assert_eq!(c.peek(), None);
+}
+
+#[test]
 fn capacity_must_be_a_power_of_two() {
     for capacity in [0, 3, 6, 1000] {
         assert_eq!(

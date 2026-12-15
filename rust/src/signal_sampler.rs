@@ -5,8 +5,9 @@
 //! freed in the meantime. A tick interrupts one running thread, so only threads on the CPU are
 //! sampled.
 //!
-//! Each session allocates its own buffer. Frames keep their instruction only for
-//! [`Lines::LastInstruction`], which needs it: one word per frame instead of two otherwise.
+//! The first session allocates the buffer at its configured size; later sessions reuse it.
+//! Frames keep their instruction only for [`Lines::LastInstruction`], which needs it: one word
+//! per frame instead of two otherwise.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use crate::encode::pprof::{StringTable, ffi::FFIFrame};
 use timer::Timer;
 use timer::{Mode, SignalHandler};
-use unwind::{Frame, FrameFormat, MAX_FRAMES, PopError, Recorder, RecorderError, SampleMetadata};
+use unwind::{Frame, FrameFormat, InstallError, MAX_FRAMES, PopError, SampleMetadata};
 
 use pyo3::Python;
 use pyroscope_python_thread_state as thread_state;
@@ -60,13 +61,16 @@ pub struct Config {
     pub signal_timer: SignalTimer,
     pub lines: Lines,
     /// Bytes for recorded stacks, rounded down to a power of two. `None` picks
-    /// [`default_buffer_size`].
+    /// [`default_buffer_size`]. Only the first session's size applies: its buffer is kept for
+    /// the life of the process.
     pub buffer_size: Option<usize>,
 }
 
 pub type Error = String;
 
 const MAX_DRAIN_STACKS: usize = 64;
+
+const LOG_TAG: &str = "Pyroscope::Signal";
 
 const WORD: usize = size_of::<u64>();
 
@@ -126,8 +130,6 @@ pub struct SignalHandlerSession {
     timer: SharedTimer,
     // Dropped after the timer, see the `Drop` impl.
     _handler: SignalHandler,
-    // Dropped after the handler is removed, so that only handlers already running can hold it.
-    recorder: Recorder,
     buf: Vec<Frame>,
     resolver: resolve::Resolver<resolve::PYO3Types>,
 }
@@ -154,20 +156,27 @@ impl SignalHandlerSession {
         unsafe { thread_state::init(py) }
             .map_err(|error| format!("failed to locate the Python thread state: {error:?}"))?;
         let resolver = resolve::Resolver::new(config.lines);
-        let buf = vec![Frame::default(); MAX_FRAMES];
-        // Locals drop in reverse order: on an error below, the handler is removed first.
-        let recorder = Recorder::install(capacity, format).map_err(|error| match error {
-            RecorderError::AlreadyInstalled => {
-                "another session holds the signal buffer".to_string()
-            }
-            RecorderError::Capacity => {
-                format!("invalid signal buffer capacity of {capacity} words")
-            }
-            RecorderError::Alloc => format!(
+        let installed = unwind::install(capacity, format).map_err(|error| match error {
+            InstallError::Capacity => format!("invalid signal buffer capacity of {capacity} words"),
+            InstallError::Alloc => format!(
                 "failed to allocate {} bytes for the signal buffer",
                 capacity * WORD
             ),
         })?;
+        if installed != capacity {
+            log::warn!(
+                target: LOG_TAG,
+                "keeping the signal buffer of {} bytes allocated by the first session, {} bytes requested",
+                installed * WORD,
+                capacity * WORD
+            );
+        }
+
+        // Discard what a previous session left behind.
+        let mut buf = vec![Frame::default(); MAX_FRAMES];
+        if let Some(mut consumer) = unwind::consumer() {
+            while consumer.pop(&mut buf).is_ok() {}
+        }
 
         let signal_handler = SignalHandler::install(Timer::SIGNAL, signal_handler)
             .map_err(|e| format!("failed to install the signal handler: {e}"))?;
@@ -186,7 +195,6 @@ impl SignalHandlerSession {
         Ok(SignalHandlerSession {
             timer: Arc::new(Mutex::new(Some(timer))),
             _handler: signal_handler,
-            recorder,
             buf,
             resolver,
         })
@@ -199,7 +207,9 @@ impl SignalHandlerSession {
     /// Resolves a bounded batch of recorded stacks, each innermost frame first.
     /// Returning even while producers are busy lets the sampling thread upload and stop.
     pub fn drain(&mut self, strings: &mut StringTable, mut sample: impl FnMut(&[FFIFrame], usize)) {
-        let mut consumer = self.recorder.consumer();
+        let Some(mut consumer) = unwind::consumer() else {
+            return;
+        };
         for _ in 0..MAX_DRAIN_STACKS {
             let (n, metadata) = match consumer.pop(&mut self.buf) {
                 Ok(record) => record,

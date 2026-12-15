@@ -199,12 +199,12 @@ pub struct Consumer<'a> {
 }
 
 impl Consumer<'_> {
-    /// Copies the next record into `out` and returns its length and metadata.
-    pub fn pop_slice(&mut self, out: &mut [u64]) -> Result<(usize, u32), PopError> {
+    /// The length and metadata of the next record, which stays in the buffer. `None` if empty.
+    pub fn peek(&mut self) -> Option<(usize, u32)> {
         if self.tail == self.head {
             self.head = self.rb.head.load(Ordering::Acquire);
             if self.tail == self.head {
-                return Err(PopError::Empty);
+                return None;
             }
         }
         // SAFETY: the record is published and the producer does not reuse its slots until tail
@@ -217,6 +217,12 @@ impl Consumer<'_> {
             len < self.head.wrapping_sub(self.tail),
             "record overruns the published words"
         );
+        Some((len, metadata))
+    }
+
+    /// Copies the next record into `out` and returns its length and metadata.
+    pub fn pop_slice(&mut self, out: &mut [u64]) -> Result<(usize, u32), PopError> {
+        let (len, metadata) = self.peek().ok_or(PopError::Empty)?;
         if len > out.len() {
             return Err(PopError::TooSmall { needed: len });
         }
