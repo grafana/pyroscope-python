@@ -8,9 +8,9 @@ pub use time_range::TimeRange;
 use crate::ffi::FFIInternedString;
 use crate::ffi::{FFIFrame, FFISampleValues};
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
+use hashbrown::HashMap;
 use hashbrown::hash_map::EntryRef;
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

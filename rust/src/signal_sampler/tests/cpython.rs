@@ -23,12 +23,10 @@ fn assert_stack(expected: Vec<ExpectedFrame>, count: usize) -> PyResult<usize> {
         .map_err(|error| PyAssertionError::new_err(format!("unwind failed: {error:?}")))?;
     for mode in [Lines::LastInstruction, Lines::First, Lines::NoLine] {
         let mut strings = StringTable::new();
-        let mut resolver = Resolver::<PYO3Types>::new(mode);
-        let resolved = resolver
-            .resolve_stack(raw, count, &mut strings)
-            .map_err(|error| {
-                PyAssertionError::new_err(format!("{mode:?}: {error:?}; raw stack: {raw:?}"))
-            })?;
+        let mut resolver = Resolver::<PYO3Types, unwind::Kindasafe>::new(mode);
+        let resolved = unsafe { resolver.resolve_stack(raw, &mut strings) }.map_err(|error| {
+            PyAssertionError::new_err(format!("{mode:?}: {error:?}; raw stack: {raw:?}"))
+        })?;
         let mut table = Vec::new();
         strings.clone_pprof_table(&mut table);
         let actual: Vec<_> = resolved
