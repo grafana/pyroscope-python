@@ -89,6 +89,7 @@ static void write_layouts(void) {
     print_usize("CO_FIRSTLINENO", offsetof(PyCodeObject, co_firstlineno));
     print_usize("CO_LINETABLE", offsetof(PyCodeObject, co_linetable));
     print_usize("CO_CODE_ADAPTIVE", offsetof(PyCodeObject, co_code_adaptive));
+    print_usize("CODEUNIT_SIZE", sizeof(_Py_CODEUNIT));
     print_usize("UNICODE_LENGTH", offsetof(PyASCIIObject, length));
     print_usize("UNICODE_STATE", offsetof(PyASCIIObject, state));
     print_usize("ASCII_SIZE", sizeof(PyASCIIObject));
