@@ -1,23 +1,21 @@
 //! Samples the current process by unwinding python stacks inside a `SIGPROF` handler.
 //!
 //! The C signal callback delegates to `unwind::handler`, which records code object addresses into a
-//! ring buffer. A normal thread drains it and resolves names, tolerating code objects that were
-//! freed in the meantime. A tick interrupts one running thread, so only threads on the CPU are
-//! sampled.
+//! ring buffer, with the thread's [`crate::tracing_context`]. A normal thread drains it and resolves
+//! names, tolerating code objects that were freed in the meantime. A tick interrupts one running
+//! thread, so only threads on the CPU are sampled.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::encode::pprof::{StringTable, ffi::FFIFrame};
-use ringbuffer::PopError;
 use timer::Timer;
 use timer::{Mode, SignalHandler};
-use unwind::{Frame, MAX_FRAMES, SampleMetadata};
+use unwind::{RecordBuffer, SampleMetadata};
 
 use pyo3::Python;
 use pyroscope_python_thread_state as thread_state;
 use pyroscope_python_unwind as unwind;
-use pyroscope_ringbuffer as ringbuffer;
 use pyroscope_signal_timer as timer;
 
 use pyroscope_python_resolve as resolve;
@@ -27,7 +25,8 @@ extern "C" fn signal_handler(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut
     // SAFETY: SignalHandler installs this callback with SA_SIGINFO, so the kernel
     // supplies a valid siginfo_t for the duration of the callback.
     let count = sample_count(unsafe { &*info });
-    unwind::handler(SampleMetadata { count });
+    let context = crate::tracing_context::current();
+    unwind::handler(SampleMetadata { count, context });
 }
 
 fn sample_count(info: &libc::siginfo_t) -> usize {
@@ -92,8 +91,52 @@ pub struct SignalHandlerSession {
     timer: SharedTimer,
     // Dropped after the timer, see the `Drop` impl.
     _handler: SignalHandler,
-    buf: Vec<Frame>,
+    records: Records,
+}
+
+/// Reads and resolves the stacks the handler recorded.
+pub struct Records {
+    buf: Box<RecordBuffer>,
     resolver: resolve::Resolver<resolve::PYO3Types>,
+}
+
+impl Records {
+    pub fn new(lines: Lines) -> Records {
+        Records {
+            buf: Box::new([Default::default(); unwind::MAX_RECORD]),
+            resolver: resolve::Resolver::new(lines),
+        }
+    }
+
+    /// Discards what is recorded.
+    pub fn discard(&mut self) {
+        if let Some(mut consumer) = unwind::consumer() {
+            while consumer.pop(&mut self.buf).is_some() {}
+        }
+    }
+
+    /// Resolves a bounded batch of recorded stacks, each innermost frame first.
+    /// Returning even while producers are busy lets the sampling thread upload and stop.
+    pub fn drain(
+        &mut self,
+        strings: &mut StringTable,
+        mut sample: impl FnMut(&[FFIFrame], SampleMetadata, &mut StringTable),
+    ) {
+        let Some(mut consumer) = unwind::consumer() else {
+            return;
+        };
+        for _ in 0..MAX_DRAIN_STACKS {
+            let Some(record) = consumer.pop(&mut self.buf) else {
+                break;
+            };
+            if let Ok(frames) =
+                self.resolver
+                    .resolve_stack(record.frames, record.metadata.count, strings)
+            {
+                sample(frames, record.metadata, strings);
+            }
+        }
+    }
 }
 
 impl SignalHandlerSession {
@@ -111,13 +154,9 @@ impl SignalHandlerSession {
         // SAFETY: recovery was installed above.
         unsafe { thread_state::init(py) }
             .map_err(|error| format!("failed to locate the Python thread state: {error:?}"))?;
-        let resolver = resolve::Resolver::new(config.lines);
-
         // Discard what a previous session left behind.
-        let mut buf = vec![Frame::default(); MAX_FRAMES];
-        if let Some(mut consumer) = unwind::consumer() {
-            while consumer.pop_slice(&mut buf).is_ok() {}
-        }
+        let mut records = Records::new(config.lines);
+        records.discard();
 
         let signal_handler = SignalHandler::install(Timer::SIGNAL, signal_handler)
             .map_err(|e| format!("failed to install the signal handler: {e}"))?;
@@ -136,8 +175,7 @@ impl SignalHandlerSession {
         Ok(SignalHandlerSession {
             timer: Arc::new(Mutex::new(Some(timer))),
             _handler: signal_handler,
-            buf,
-            resolver,
+            records,
         })
     }
 
@@ -145,25 +183,8 @@ impl SignalHandlerSession {
         self.timer.clone()
     }
 
-    /// Resolves a bounded batch of recorded stacks, each innermost frame first.
-    /// Returning even while producers are busy lets the sampling thread upload and stop.
-    pub fn drain(&mut self, strings: &mut StringTable, mut sample: impl FnMut(&[FFIFrame], usize)) {
-        let Some(mut consumer) = unwind::consumer() else {
-            return;
-        };
-        for _ in 0..MAX_DRAIN_STACKS {
-            let (n, metadata) = match consumer.pop_slice(&mut self.buf) {
-                Ok(record) => record,
-                Err(PopError::Empty) => break,
-                Err(PopError::TooSmall { .. }) => unreachable!("buffer fits MAX_FRAMES"),
-            };
-            if let Ok(frames) = self
-                .resolver
-                .resolve_stack(&self.buf[..n], metadata.count, strings)
-            {
-                sample(frames, metadata.count);
-            }
-        }
+    pub fn records(&mut self) -> &mut Records {
+        &mut self.records
     }
 }
 

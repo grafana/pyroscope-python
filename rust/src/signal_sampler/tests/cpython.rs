@@ -1,14 +1,20 @@
+use crate::signal_backend::ProfileBuffer;
+use crate::signal_sampler::Records;
+use crate::tracing_context::{self, TracingContext};
+use crate::utils::TimeRange;
 use pyo3::{exceptions::PyAssertionError, prelude::*, types::PyModule, wrap_pyfunction};
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 use pyroscope_python_thread_state as thread_state;
 use pyroscope_python_unwind::{self as unwind, Frame, MAX_FRAMES};
+use pyroscope_signal_timer::{SignalHandler, Timer};
 use std::{
     ffi::CString,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 const SOURCE: &str = include_str!("../../../../scripts/tests/resolve_stacks.py");
+const TRACING_SOURCE: &str = include_str!("../../../../scripts/tests/tracing_stacks.py");
 const FOREIGN_SOURCE: &str = "def leaf():\n    return assert_stack(expected)\n";
 const FOREIGN_FILENAME: &str = "foreign_🐍.py";
 static STACKS_CHECKED: AtomicUsize = AtomicUsize::new(0);
@@ -124,7 +130,11 @@ fn assert_profile_weight(
 }
 
 fn source_line(marker: &str) -> i32 {
-    let lines: Vec<_> = SOURCE
+    source_line_in(SOURCE, marker)
+}
+
+fn source_line_in(source: &str, marker: &str) -> i32 {
+    let lines: Vec<_> = source
         .lines()
         .enumerate()
         .filter(|(_, line)| {
@@ -379,4 +389,169 @@ fn resolves_real_cpython_stack_shapes() {
             }
         }
     });
+}
+
+/// Raises `SIGPROF` on the calling thread `samples` times: each delivery records one sample.
+#[pyfunction]
+fn sample(samples: usize) -> usize {
+    for _ in 0..samples {
+        // SAFETY: no memory preconditions. The test installed the sampler's handler.
+        assert_eq!(unsafe { libc::raise(libc::SIGPROF) }, 0);
+    }
+    samples
+}
+
+#[test]
+fn signal_samples_carry_the_tracing_context_of_the_sampled_thread() {
+    let _guard = crate::signal_sampler::METRICS_LOCK.lock().unwrap();
+    init();
+    let mut records = Records::new(Lines::LastInstruction);
+    records.discard();
+    unwind::METRICS.take_drop_counts();
+    let span_a = TracingContext {
+        span_id: 0x8000_0000_0000_00a1,
+        span_name: 0,
+        trace_id: 0xa1a2_a3a4_a5a6_a7a8_a9aa_abac_adae_afb0,
+    };
+    let span_b = TracingContext {
+        span_id: 0xb1,
+        span_name: 0,
+        trace_id: 0xb2,
+    };
+    let handler = SignalHandler::install(Timer::SIGNAL, super::signal_handler).unwrap();
+    Python::attach(|py| {
+        let module = PyModule::from_code(
+            py,
+            &CString::new(TRACING_SOURCE).unwrap(),
+            c"tracing_stacks.py",
+            c"tracing_stacks",
+        )
+        .unwrap();
+        module
+            .add_function(wrap_pyfunction!(sample, &module).unwrap())
+            .unwrap();
+        for function in [
+            wrap_pyfunction!(tracing_context::set_tracing_context, &module),
+            wrap_pyfunction!(tracing_context::clear_tracing_context, &module),
+            wrap_pyfunction!(tracing_context::register_span_name, &module),
+        ] {
+            module.add_function(function.unwrap()).unwrap();
+        }
+        for (name, value) in [
+            ("SPAN_A", u128::from(span_a.span_id)),
+            ("TRACE_A", span_a.trace_id),
+            ("SPAN_B", u128::from(span_b.span_id)),
+            ("TRACE_B", span_b.trace_id),
+        ] {
+            module.setattr(name, value).unwrap();
+        }
+        module
+            .getattr("main")
+            .unwrap()
+            .call0()
+            .unwrap_or_else(|error| panic!("{error}"));
+    });
+    drop(handler);
+    let mut buffer = ProfileBuffer::new();
+    buffer.add_records(&mut records);
+    assert_eq!(
+        unwind::consumer()
+            .unwrap()
+            .pop(&mut [Default::default(); unwind::MAX_RECORD]),
+        None,
+        "one drain batch holds every sample"
+    );
+    let range = TimeRange::new(
+        std::time::UNIX_EPOCH,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    let profile = buffer.report(100, &range).unwrap();
+
+    let mut actual: Vec<_> = profile
+        .sample
+        .iter()
+        .map(|sample| {
+            let stack: Vec<_> = sample
+                .location_id
+                .iter()
+                .rev()
+                .flat_map(|id| {
+                    let location = profile.location.iter().find(|l| l.id == *id).unwrap();
+                    location.line.iter().map(|line| {
+                        let function = profile
+                            .function
+                            .iter()
+                            .find(|f| f.id == line.function_id)
+                            .unwrap();
+                        (
+                            profile.string_table[function.name as usize].clone(),
+                            profile.string_table[function.filename as usize].clone(),
+                            line.line,
+                        )
+                    })
+                })
+                .collect();
+            let labels: Vec<_> = sample
+                .label
+                .iter()
+                .map(|label| {
+                    (
+                        profile.string_table[label.key as usize].clone(),
+                        profile.string_table[label.str as usize].clone(),
+                    )
+                })
+                .collect();
+            (stack, labels, sample.value.clone())
+        })
+        .collect();
+    actual.sort();
+    let frame = |name: &str, marker: &str| {
+        (
+            name.to_owned(),
+            "tracing_stacks.py".to_owned(),
+            i64::from(source_line_in(TRACING_SOURCE, marker)),
+        )
+    };
+    let labels = |context: TracingContext, name: &str| {
+        vec![
+            ("span_id".to_owned(), format!("{:016x}", context.span_id)),
+            ("span_name".to_owned(), name.to_owned()),
+            ("trace_id".to_owned(), format!("{:032x}", context.trace_id)),
+        ]
+    };
+    let traced = |root: (String, String, i64)| {
+        vec![
+            root,
+            frame("traced", "call: traced"),
+            frame("handle", "call: handle"),
+        ]
+    };
+    let untraced = |root| vec![root, frame("untraced", "call: untraced")];
+    // Every sample of the run is one of these, with exactly its own thread's labels, and
+    // nothing was dropped. One sample is 10ms at 100 Hz.
+    let mut expected = vec![
+        (
+            untraced(frame("main", "untraced: main")),
+            vec![],
+            vec![2 * 10_000_000],
+        ),
+        (
+            traced(frame("main", "traced: main")),
+            labels(span_a, "GET /a"),
+            vec![3 * 10_000_000],
+        ),
+        (
+            untraced(frame("worker", "untraced: worker")),
+            vec![],
+            vec![7 * 10_000_000],
+        ),
+        (
+            traced(frame("worker", "traced: worker")),
+            labels(span_b, "worker span"),
+            vec![5 * 10_000_000],
+        ),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected, "full profile: {profile:#?}");
 }

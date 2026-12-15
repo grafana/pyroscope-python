@@ -22,6 +22,13 @@
 - Do not reject threads by comparing their DTV generation with the generation of the thread that ran the search. That is only an upper bound of libpython's, and it drops genuine threads, for good on glibc 2.35.
 - Keep these cases documented in the `thread_state::glibc` module docs of `python-unwind`.
 
+## Tracing context in the signal handler
+
+- The Signal profiler's tracing context (span ID, span name index, trace ID) lives in pthread specifics, like async-profiler's in pyroscope-java. The `SIGPROF` callback reads it with `pthread_getspecific`. Do not move it to Rust `thread_local!` or C `__thread` variables of the extension: they are in dynamic TLS, see above.
+- The span ID is the valid flag: a set clears it first and writes it last, a clear clears it first, and the handler reads the other keys only while it is set. Keep this order so that a sample never mixes two contexts.
+- A tracing context costs ring buffer slots only when set. Keep the record header one word.
+- Keep these points documented in the `tracing_context` module docs.
+
 ## Fault recovery signal handlers
 
 - The purpose of kindasafe reads is to read memory directly without syscalls on the successful memory-load path. Preserve this design goal: do not replace them with syscall-based memory reads or add per-read syscalls.

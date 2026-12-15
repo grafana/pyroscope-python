@@ -1,11 +1,14 @@
 use crate::{
     encode::{
         r#gen::google::Profile,
-        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, StringTable, ffi::FFIFrame},
+        pprof::{
+            FunctionMirror, PProfBuilder, PySpyProfile, StringLabel, StringTable, ffi::FFIFrame,
+        },
     },
     error::{PyroscopeError, Result},
     pyspy_backend::Reporter,
-    signal_sampler::{self, SharedTimer, SignalHandlerSession, SignalTimer},
+    signal_sampler::{self, Records, SharedTimer, SignalHandlerSession, SignalTimer},
+    tracing_context,
     utils::TimeRange,
 };
 use pyo3::prelude::*;
@@ -53,11 +56,7 @@ impl Signal {
                     let Ok(mut buffer) = buffer.lock() else {
                         break;
                     };
-                    let ProfileBuffer {
-                        builder, strings, ..
-                    } = &mut *buffer;
-                    // TODO: Apply thread tags once samples include the thread ID.
-                    session.drain(strings, |frames, count| add_sample(builder, frames, count));
+                    buffer.add_records(session.records());
                 }
                 if config.sampler.signal_timer == SignalTimer::CTimer {
                     threads::detach();
@@ -99,6 +98,7 @@ impl Drop for Signal {
 pub struct ProfileBuffer {
     builder: PProfBuilder<PySpyProfile>,
     strings: StringTable,
+    labels: tracing_context::Labels,
     drop_name: String,
     string_table_windows: u8,
 }
@@ -108,9 +108,25 @@ impl ProfileBuffer {
         Self {
             builder: PProfBuilder::new(),
             strings: StringTable::new(),
+            labels: Default::default(),
             drop_name: String::new(),
             string_table_windows: 0,
         }
+    }
+
+    /// Adds a batch of recorded stacks, labeled with their tracing contexts.
+    pub fn add_records(&mut self, records: &mut Records) {
+        let ProfileBuffer {
+            builder,
+            strings,
+            labels,
+            ..
+        } = self;
+        // TODO: Apply thread tags once samples include the thread ID.
+        records.drain(strings, |frames, metadata, strings| {
+            let labels = labels.of(metadata.context, strings);
+            add_labeled_sample(builder, frames, labels, metadata.count);
+        });
     }
 
     fn record_dropped_stacks(&mut self, counts: impl IntoIterator<Item = (&'static str, usize)>) {
@@ -160,7 +176,16 @@ impl ProfileBuffer {
 }
 
 fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[FFIFrame], count: usize) {
-    builder.add_sample(
+    add_labeled_sample(builder, frames, &[], count);
+}
+
+fn add_labeled_sample(
+    builder: &mut PProfBuilder<PySpyProfile>,
+    frames: &[FFIFrame],
+    labels: &[StringLabel],
+    count: usize,
+) {
+    builder.add_labeled_sample(
         frames.iter().map(|frame| {
             (
                 FunctionMirror {
@@ -170,6 +195,7 @@ fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[FFIFrame], cou
                 i64::from(frame.line.max(0)),
             )
         }),
+        labels,
         [i64::try_from(count).unwrap_or(i64::MAX)],
     );
 }
@@ -301,10 +327,8 @@ pub(crate) mod tests {
         counts: &[usize],
     ) -> Profile {
         let mut buffer = ProfileBuffer {
-            builder: PProfBuilder::new(),
             strings,
-            drop_name: String::new(),
-            string_table_windows: 0,
+            ..ProfileBuffer::new()
         };
         for &count in counts {
             add_sample(&mut buffer.builder, frames, count);

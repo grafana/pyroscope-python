@@ -17,6 +17,29 @@ For source builds, initialize the native dependency submodules with
 `git submodule update --init --recursive`. Cargo uses the `py-spy` submodule
 as a local path dependency; its version is pinned by the parent repository.
 
+## Tracing context
+
+The Signal CPU profiler labels samples with the span the sampled thread was running, so that
+profiles can be linked to traces. Like async-profiler in pyroscope-java, the span is kept per
+thread in pthread specifics, and the `SIGPROF` handler reads it for the interrupted thread:
+
+```python
+import pyroscope
+
+name = pyroscope.register_span_name("GET /users")  # interned, an integer > 0
+pyroscope.set_tracing_context(span_id, name, trace_id)  # W3C IDs as integers
+try:
+    handle_request()
+finally:
+    pyroscope.clear_tracing_context()
+```
+
+Samples taken while a context is set carry the labels `span_id` (16 hex digits), `span_name` and
+`trace_id` (32 hex digits). A zero `span_id` clears the context. Registered span names are kept
+for the life of the process, so register only a bounded set of names. The PySpy profiler does not
+read the tracing context. [pyroscope-otel](https://github.com/grafana/otel-profiling-python) sets
+it from OpenTelemetry spans.
+
 ## License
 
 Apache-2.0
