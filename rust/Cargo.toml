@@ -56,9 +56,11 @@ pyo3.workspace = true
 
 [profile.release]
 lto = "fat"
+strip = "symbols"
 
 [profile.bench]
 debug = 1
+strip = "none"
 
 [build-dependencies]
 cmake = "0.1"

@@ -45,6 +45,7 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-too
 ENV CFLAGS="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer -g"
 ENV CXXFLAGS="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer -g"
 ENV RUSTFLAGS="-Zsanitizer=address -Zsanitizer-recover=address -Cforce-frame-pointers=yes -Cdebuginfo=2"
+ENV CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
 WORKDIR /pyroscope-python
 COPY pyproject.toml setup.py ./
