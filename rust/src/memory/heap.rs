@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hashbrown::HashMap;
 use pyo3::Python;
@@ -79,8 +81,9 @@ impl HeapTracker {
     pub(crate) fn add_sample_no_cpython(&mut self, ptr: usize, tb: Box<Traceback>) {
         let previous = self.allocs_m.insert(ptr, tb);
 
-        debug_assert!(
-            previous.is_none(),
+        #[cfg(debug_assertions)]
+        assert!(
+            previous.is_none() || UNTRACKED_FREES.load(Ordering::Relaxed),
             "add_sample: found existing entry for key that should have been removed"
         );
         drop(previous);
@@ -116,6 +119,23 @@ impl HeapTracker {
         self.reset_sampling_state_no_cpython();
     }
 
+    fn suspend_sampling_no_cpython(&mut self) -> SamplingState {
+        let state = SamplingState {
+            allocated_memory: self.allocated_memory,
+            current_sample_size: self.current_sample_size,
+        };
+        self.allocated_memory = 0;
+        self.current_sample_size = u64::MAX;
+        state
+    }
+
+    fn resume_sampling_no_cpython(&mut self, state: SamplingState) -> u64 {
+        let counted = self.allocated_memory;
+        self.allocated_memory = state.allocated_memory;
+        self.current_sample_size = state.current_sample_size;
+        counted
+    }
+
     fn next_sample_size_no_cpython(&mut self, sample_size: u32) -> u32 {
         next_sample_size_no_cpython(&mut self.rng, sample_size)
     }
@@ -131,6 +151,11 @@ impl HeapTracker {
     fn tracked(&self, ptr: usize) -> Option<&Traceback> {
         self.allocs_m.get(&ptr).map(|tb| &**tb)
     }
+}
+
+struct SamplingState {
+    allocated_memory: u64,
+    current_sample_size: u64,
 }
 
 fn next_sample_size_no_cpython(rng: &mut MinstdRand, sample_size: u32) -> u32 {
@@ -180,12 +205,22 @@ pub(crate) fn memalloc_heap_postfork_child(_py: Python<'_>) {
     }
 }
 
+#[cfg(debug_assertions)]
+static UNTRACKED_FREES: AtomicBool = AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+pub(crate) fn note_untracked_free() {
+    UNTRACKED_FREES.store(true, Ordering::Relaxed);
+}
+
 #[must_use]
 pub(crate) fn memalloc_heap_tracker_init_no_cpython(_py: Python<'_>, sample_size: u32) -> bool {
     unsafe {
         HEAP_TRACKER.with(|instance| {
             if instance.is_none() {
                 *instance = Some(HeapTracker::new(sample_size));
+                #[cfg(debug_assertions)]
+                UNTRACKED_FREES.store(false, Ordering::Relaxed);
                 true
             } else {
                 false
@@ -206,6 +241,34 @@ pub(crate) fn memalloc_heap_no_cpython(_py: Python<'_>) {
                 tracker.export_heap_no_cpython();
             }
         });
+    }
+}
+
+pub(crate) fn memalloc_heap_count_bytes_no_sampling(_py: Python<'_>, probe: impl FnOnce()) -> u64 {
+    let suspended = unsafe {
+        HEAP_TRACKER.with(|instance| Some(instance.as_mut()?.suspend_sampling_no_cpython()))
+    };
+    probe();
+    let Some(state) = suspended else {
+        return 0;
+    };
+    unsafe {
+        HEAP_TRACKER.with(|instance| {
+            instance
+                .as_mut()
+                .map_or(0, |tracker| tracker.resume_sampling_no_cpython(state))
+        })
+    }
+}
+
+#[cfg(all(test, Py_3_12, not(miri)))]
+pub(crate) fn memalloc_heap_is_tracked(_py: Python<'_>, ptr: *mut c_void) -> bool {
+    unsafe {
+        HEAP_TRACKER.with(|instance| {
+            instance
+                .as_ref()
+                .is_some_and(|tracker| tracker.tracked(ptr as usize).is_some())
+        })
     }
 }
 
@@ -429,6 +492,23 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert_eq!(tracker.allocated_memory, 0);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
+    fn suspended_sampling_counts_bytes_and_resumes_where_it_was() {
+        let mut tracker = HeapTracker::new(1024);
+        assert_eq!(tracker.should_sample_no_cpython(10), None);
+        let state = tracker.suspend_sampling_no_cpython();
+        assert_eq!(tracker.should_sample_no_cpython(usize::MAX >> 1), None);
+        assert_eq!(tracker.should_sample_no_cpython(64), None);
+        assert_eq!(
+            tracker.resume_sampling_no_cpython(state),
+            (usize::MAX >> 1) as u64 + 64
+        );
+        assert_eq!(tracker.current_sample_size, 77);
+        assert_eq!(tracker.should_sample_no_cpython(66), None);
+        assert_eq!(tracker.should_sample_no_cpython(1), Some(77));
     }
 
     #[test]

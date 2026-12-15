@@ -14,10 +14,14 @@
 #endif
 
 #if PY_VERSION_HEX >= 0x030e0000
+#include <internal/pycore_interp_structs.h>
 #include <internal/pycore_interpframe_structs.h>
 #include <internal/pycore_stackref.h>
 #else
 #include <internal/pycore_frame.h>
+#endif
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030e0000
+#include <internal/pycore_interp.h>
 #endif
 
 static FILE *out;
@@ -60,6 +64,10 @@ static void write_layouts(void) {
     print_usize("THREAD_FRAME", offsetof(PyThreadState, current_frame));
 #endif
     print_usize("THREAD_ID", offsetof(PyThreadState, thread_id));
+#if PY_VERSION_HEX >= 0x030c0000
+    print_usize("THREAD_INTERP", offsetof(PyThreadState, interp));
+    print_usize("INTERP_CEVAL_GIL", offsetof(PyInterpreterState, ceval.gil));
+#endif
 #if PY_VERSION_HEX < 0x030d0000
     print_usize("EXECUTABLE", offsetof(_PyInterpreterFrame, f_code));
 #else
