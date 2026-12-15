@@ -13,28 +13,54 @@ use super::traceback::TRACEBACK_MAX_NFRAME;
 
 struct MemallocContext {
     domain: PyMemAllocatorDomain,
+    hooks: Hooks,
     max_nframe: GilCell<u16>,
     saved_alloc: SavedAllocator,
+    tracked_gil: AtomicPtr<c_void>,
+    chained: GilCell<bool>,
 }
 
-static GLOBAL_MEMALLOC_CTX: MemallocContext =
-    MemallocContext::new(PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ);
+struct Hooks {
+    malloc: extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    calloc: extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+    realloc: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
+    free: extern "C" fn(*mut c_void, *mut c_void),
+}
+
+static GLOBAL_MEMALLOC_CTX: MemallocContext = MemallocContext::new(
+    PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+    Hooks {
+        malloc: memalloc_malloc,
+        calloc: memalloc_calloc,
+        realloc: memalloc_realloc,
+        free: memalloc_free,
+    },
+);
 
 #[cfg(Py_3_12)]
-static GLOBAL_MEMALLOC_CTX_MEM: MemallocContext =
-    MemallocContext::new(PyMemAllocatorDomain::PYMEM_DOMAIN_MEM);
+static GLOBAL_MEMALLOC_CTX_MEM: MemallocContext = MemallocContext::new(
+    PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
+    Hooks {
+        malloc: memalloc_malloc_mem,
+        calloc: memalloc_calloc_mem,
+        realloc: memalloc_realloc_mem,
+        free: memalloc_free_mem,
+    },
+);
 
 static MEMALLOC_ENABLED: GilCell<bool> = GilCell::new(false);
 
-#[cfg(Py_3_12)]
-static MEMALLOC_MEM_INSTALLED: GilCell<bool> = GilCell::new(false);
+const PROBE_SIZE: usize = 64;
 
 impl MemallocContext {
-    const fn new(domain: PyMemAllocatorDomain) -> Self {
+    const fn new(domain: PyMemAllocatorDomain, hooks: Hooks) -> Self {
         Self {
             domain,
+            hooks,
             max_nframe: GilCell::new(0),
             saved_alloc: SavedAllocator::new(),
+            tracked_gil: AtomicPtr::new(ptr::null_mut()),
+            chained: GilCell::new(false),
         }
     }
 
@@ -43,8 +69,18 @@ impl MemallocContext {
     }
 
     #[inline(always)]
-    unsafe fn from_ctx(ctx: *mut c_void) -> &'static Self {
-        unsafe { &*ctx.cast::<Self>().cast_const() }
+    fn tracks_calling_thread(&self) -> bool {
+        let tracked_gil = self.tracked_gil.load(Ordering::Relaxed);
+        #[cfg(Py_3_12)]
+        {
+            if tracked_gil.is_null() {
+                return false;
+            }
+            let tstate = unsafe { pyo3::ffi::compat::PyThreadState_GetUnchecked() };
+            !tstate.is_null() && unsafe { gil_of(tstate) } == tracked_gil
+        }
+        #[cfg(not(Py_3_12))]
+        !tracked_gil.is_null()
     }
 
     #[inline(always)]
@@ -56,31 +92,114 @@ impl MemallocContext {
     fn hooks(&'static self) -> PyMemAllocatorEx {
         PyMemAllocatorEx {
             ctx: self.as_ctx(),
-            malloc: Some(memalloc_malloc),
-            calloc: Some(memalloc_calloc),
-            realloc: Some(memalloc_realloc),
-            free: Some(memalloc_free),
+            malloc: Some(self.hooks.malloc),
+            calloc: Some(self.hooks.calloc),
+            realloc: Some(self.hooks.realloc),
+            free: Some(self.hooks.free),
         }
     }
 
-    fn install(&'static self, py: Python<'_>) {
-        let current = current_allocator(py, self.domain);
-        unsafe { self.saved_alloc.save(py, current) };
-        let mut alloc = self.hooks();
-        unsafe { PyMem_SetAllocator(self.domain, &mut alloc) };
+    fn is_hooks(&'static self, alloc: &PyMemAllocatorEx) -> bool {
+        alloc.ctx == self.as_ctx()
     }
 
-    fn uninstall(&self) {
+    fn install(&'static self, py: Python<'_>, gil: *mut c_void) {
+        let current = current_allocator(py, self.domain);
+        if self.is_hooks(&current) {
+            debug_assert!(self.saved_alloc.load().is_some());
+        } else if !self.chained.get(py) || !self.reaches_hooks(py, gil) {
+            unsafe { self.saved_alloc.save(py, current) };
+            let mut alloc = self.hooks();
+            unsafe { PyMem_SetAllocator(self.domain, &mut alloc) };
+        }
+        self.chained.set(py, true);
+    }
+
+    fn enable(&self, gil: *mut c_void) {
+        self.tracked_gil.store(gil, Ordering::Relaxed);
+    }
+
+    fn reaches_hooks(&self, py: Python<'_>, gil: *mut c_void) -> bool {
+        let mut allocated = true;
+        self.enable(gil);
+        let seen = heap::memalloc_heap_count_bytes_no_sampling(py, || unsafe {
+            let block = domain_malloc(self.domain, PROBE_SIZE);
+            allocated = !block.is_null();
+            domain_free(self.domain, block);
+        });
+        self.disable();
+        !allocated || seen != 0
+    }
+
+    fn uninstall(&'static self, py: Python<'_>) {
+        self.disable();
+        if !self.chained.get(py) {
+            return;
+        }
+        let current = current_allocator(py, self.domain);
+        if !self.is_hooks(&current) {
+            return;
+        }
         if let Some(mut restore) = self.saved_alloc.load() {
             unsafe { PyMem_SetAllocator(self.domain, &mut restore) };
+            self.chained.set(py, false);
         }
     }
+
+    fn disable(&self) {
+        self.tracked_gil.store(ptr::null_mut(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(Py_3_12)]
+#[inline(always)]
+unsafe fn gil_of(tstate: *mut pyo3::ffi::PyThreadState) -> *mut c_void {
+    use pyroscope_python_offsets as layout;
+    unsafe {
+        let interp = tstate
+            .cast::<u8>()
+            .add(layout::THREAD_INTERP)
+            .cast::<*const u8>()
+            .read();
+        interp
+            .add(layout::INTERP_CEVAL_GIL)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+#[cfg(Py_3_12)]
+fn calling_thread_gil(_py: Python<'_>) -> *mut c_void {
+    unsafe { gil_of(pyo3::ffi::PyThreadState_Get()) }
+}
+
+#[cfg(not(Py_3_12))]
+fn calling_thread_gil(_py: Python<'_>) -> *mut c_void {
+    ptr::NonNull::dangling().as_ptr()
 }
 
 fn current_allocator(_py: Python<'_>, domain: PyMemAllocatorDomain) -> PyMemAllocatorEx {
     let mut alloc = NO_ALLOCATOR;
     unsafe { PyMem_GetAllocator(domain, &mut alloc) };
     alloc
+}
+
+unsafe fn domain_malloc(domain: PyMemAllocatorDomain, size: usize) -> *mut c_void {
+    unsafe {
+        match domain {
+            PyMemAllocatorDomain::PYMEM_DOMAIN_MEM => pyo3::ffi::PyMem_Malloc(size),
+            _ => pyo3::ffi::PyObject_Malloc(size),
+        }
+    }
+}
+
+unsafe fn domain_free(domain: PyMemAllocatorDomain, block: *mut c_void) {
+    unsafe {
+        match domain {
+            PyMemAllocatorDomain::PYMEM_DOMAIN_MEM => pyo3::ffi::PyMem_Free(block),
+            _ => pyo3::ffi::PyObject_Free(block),
+        }
+    }
 }
 
 struct SavedAllocator {
@@ -122,26 +241,38 @@ impl SavedAllocator {
     }
 }
 
-extern "C" fn memalloc_malloc(ctx: *mut c_void, size: usize) -> *mut c_void {
-    memalloc_alloc(unsafe { MemallocContext::from_ctx(ctx) }, false, 1, size)
+macro_rules! domain_hooks {
+    ($context:ident: $malloc:ident, $calloc:ident, $realloc:ident, $free:ident) => {
+        extern "C" fn $malloc(_ctx: *mut c_void, size: usize) -> *mut c_void {
+            memalloc_alloc(&$context, false, 1, size)
+        }
+
+        extern "C" fn $calloc(_ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
+            memalloc_alloc(&$context, true, nelem, elsize)
+        }
+
+        extern "C" fn $realloc(
+            _ctx: *mut c_void,
+            ptr: *mut c_void,
+            new_size: usize,
+        ) -> *mut c_void {
+            memalloc_realloc_in(&$context, ptr, new_size)
+        }
+
+        extern "C" fn $free(_ctx: *mut c_void, ptr: *mut c_void) {
+            memalloc_free_in(&$context, ptr)
+        }
+    };
 }
 
-extern "C" fn memalloc_calloc(ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
-    memalloc_alloc(
-        unsafe { MemallocContext::from_ctx(ctx) },
-        true,
-        nelem,
-        elsize,
-    )
-}
-
-extern "C" fn memalloc_realloc(ctx: *mut c_void, ptr: *mut c_void, new_size: usize) -> *mut c_void {
-    memalloc_realloc_in(unsafe { MemallocContext::from_ctx(ctx) }, ptr, new_size)
-}
-
-extern "C" fn memalloc_free(ctx: *mut c_void, ptr: *mut c_void) {
-    memalloc_free_in(unsafe { MemallocContext::from_ctx(ctx) }, ptr)
-}
+domain_hooks!(GLOBAL_MEMALLOC_CTX: memalloc_malloc, memalloc_calloc, memalloc_realloc, memalloc_free);
+#[cfg(Py_3_12)]
+domain_hooks!(
+    GLOBAL_MEMALLOC_CTX_MEM: memalloc_malloc_mem,
+    memalloc_calloc_mem,
+    memalloc_realloc_mem,
+    memalloc_free_mem
+);
 
 #[inline(always)]
 fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
@@ -149,7 +280,11 @@ fn memalloc_free_in(memalloc_ctx: &'static MemallocContext, ptr: *mut c_void) {
         return;
     }
 
-    unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    if memalloc_ctx.tracks_calling_thread() {
+        unsafe { heap::memalloc_heap_untrack_no_cpython(ptr) };
+    } else {
+        note_untracked_free(memalloc_ctx);
+    }
 
     let Some(alloc) = memalloc_ctx.saved_alloc.load() else {
         return;
@@ -184,7 +319,7 @@ fn memalloc_alloc(
         malloc(alloc.ctx, size)
     };
 
-    if !ptr.is_null() {
+    if !ptr.is_null() && memalloc_ctx.tracks_calling_thread() {
         unsafe { memalloc_ctx.track(ptr, size) };
     }
 
@@ -204,6 +339,12 @@ fn memalloc_realloc_in(
         return ptr::null_mut();
     };
     let ptr2 = realloc(alloc.ctx, ptr, new_size);
+    if !memalloc_ctx.tracks_calling_thread() {
+        if !ptr.is_null() {
+            note_untracked_free(memalloc_ctx);
+        }
+        return ptr2;
+    }
     if !ptr2.is_null() {
         unsafe {
             heap::memalloc_heap_untrack_no_cpython(ptr);
@@ -214,6 +355,16 @@ fn memalloc_realloc_in(
     }
 
     ptr2
+}
+
+#[inline(always)]
+fn note_untracked_free(memalloc_ctx: &MemallocContext) {
+    #[cfg(debug_assertions)]
+    if !memalloc_ctx.tracked_gil.load(Ordering::Relaxed).is_null() {
+        heap::note_untracked_free();
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = memalloc_ctx;
 }
 
 pub(crate) fn memalloc_start(
@@ -246,16 +397,19 @@ pub(crate) fn memalloc_start(
         return Err(PyRuntimeError::new_err("failed to initialize heap tracker"));
     }
 
-    GLOBAL_MEMALLOC_CTX.install(py);
+    let gil = calling_thread_gil(py);
+    GLOBAL_MEMALLOC_CTX.install(py, gil);
 
     #[cfg(Py_3_12)]
     if enable_mem_domain {
         GLOBAL_MEMALLOC_CTX_MEM.max_nframe.set(py, max_nframe);
-        GLOBAL_MEMALLOC_CTX_MEM.install(py);
-        MEMALLOC_MEM_INSTALLED.set(py, true);
+        GLOBAL_MEMALLOC_CTX_MEM.install(py, gil);
+        GLOBAL_MEMALLOC_CTX_MEM.enable(gil);
     }
     #[cfg(not(Py_3_12))]
     let _ = enable_mem_domain;
+
+    GLOBAL_MEMALLOC_CTX.enable(gil);
 
     MEMALLOC_ENABLED.set(py, true);
 
@@ -263,16 +417,12 @@ pub(crate) fn memalloc_start(
 }
 
 pub(crate) fn memalloc_stop(py: Python<'_>) {
+    GLOBAL_MEMALLOC_CTX.uninstall(py);
+    #[cfg(Py_3_12)]
+    GLOBAL_MEMALLOC_CTX_MEM.uninstall(py);
+
     if !MEMALLOC_ENABLED.get(py) {
         return;
-    }
-
-    GLOBAL_MEMALLOC_CTX.uninstall();
-
-    #[cfg(Py_3_12)]
-    if MEMALLOC_MEM_INSTALLED.get(py) {
-        GLOBAL_MEMALLOC_CTX_MEM.uninstall();
-        MEMALLOC_MEM_INSTALLED.set(py, false);
     }
 
     heap::memalloc_heap_tracker_deinit_no_cpython(py);
@@ -290,13 +440,16 @@ pub(crate) fn memalloc_heap_py(py: Python<'_>) {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use std::cell::Cell;
     use std::ffi::{CStr, c_void};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pyo3::ffi;
-    use pyo3::types::{PyModule, PyTuple};
+    use pyo3::types::{PyBytes, PyModule, PyTuple};
 
-    use super::super::cpython_tests::{Frame, Sample, dropped, lock, take_samples};
+    use super::super::cpython_tests::{
+        Frame, Sample, dropped, in_child_process, lock, take_samples,
+    };
     use super::*;
 
     const OBJ: PyMemAllocatorDomain = PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ;
@@ -325,6 +478,30 @@ mod tests {
 
     fn hooks(memalloc_ctx: &'static MemallocContext) -> Allocator {
         comparable(memalloc_ctx.hooks())
+    }
+
+    fn hooked(original: (Allocator, Allocator)) -> (Allocator, Allocator) {
+        let mem = if cfg!(Py_3_12) {
+            mem_hooks()
+        } else {
+            original.1
+        };
+        (hooks(&GLOBAL_MEMALLOC_CTX), mem)
+    }
+
+    fn mem_hooks() -> Allocator {
+        #[cfg(Py_3_12)]
+        return hooks(&GLOBAL_MEMALLOC_CTX_MEM);
+        #[cfg(not(Py_3_12))]
+        unreachable!("no MEM-domain hooks before Python 3.12");
+    }
+
+    fn saved_allocators() -> (Option<Allocator>, Option<Allocator>) {
+        #[cfg(Py_3_12)]
+        let mem = GLOBAL_MEMALLOC_CTX_MEM.saved_alloc.load().map(comparable);
+        #[cfg(not(Py_3_12))]
+        let mem = None;
+        (GLOBAL_MEMALLOC_CTX.saved_alloc.load().map(comparable), mem)
     }
 
     fn assert_error<E: pyo3::PyTypeInfo>(py: Python<'_>, result: PyResult<()>, message: &str) {
@@ -439,11 +616,18 @@ def track_site(size):
     static REAL_OBJ: SavedAllocator = SavedAllocator::new();
     static FAILING: AtomicUsize = AtomicUsize::new(0);
 
+    thread_local! {
+        static LIBC: Cell<bool> = const { Cell::new(false) };
+    }
+
     fn real_obj() -> PyMemAllocatorEx {
         REAL_OBJ.load().unwrap()
     }
 
     extern "C" fn fake_malloc(_ctx: *mut c_void, size: usize) -> *mut c_void {
+        if LIBC.get() {
+            return unsafe { libc::malloc(size) };
+        }
         let real = real_obj();
         real.malloc.unwrap()(real.ctx, size)
     }
@@ -465,6 +649,10 @@ def track_site(size):
     }
 
     extern "C" fn fake_free(_ctx: *mut c_void, ptr: *mut c_void) {
+        if LIBC.get() {
+            unsafe { libc::free(ptr) };
+            return;
+        }
         let real = real_obj();
         real.free.unwrap()(real.ctx, ptr);
     }
@@ -651,6 +839,353 @@ def track_site(size):
             call("obj_free_site", &[]);
             call("mem_free_site", &[]);
             assert_eq!(site_samples(), []);
+        });
+    }
+
+    fn alloc_and_free(module: &Bound<'_, PyModule>) -> Vec<Sample> {
+        call(module, "obj_malloc_site", &[1000]);
+        call(module, "obj_free_site", &[]);
+        call(module, "mem_malloc_site", &[2000]);
+        call(module, "mem_free_site", &[]);
+        site_samples()
+    }
+
+    fn tracked() -> Vec<Sample> {
+        let mut samples = vec![(vec![site("obj_malloc_site", 2)], vec![1, 1000, 0, 0])];
+        if cfg!(Py_3_12) {
+            samples.push((vec![site("mem_malloc_site", 10)], vec![1, 2000, 0, 0]));
+        }
+        samples.sort();
+        samples
+    }
+
+    fn saved_over(below: (Allocator, Allocator)) -> (Option<Allocator>, Option<Allocator>) {
+        (Some(below.0), cfg!(Py_3_12).then_some(below.1))
+    }
+
+    fn tracemalloc_traces(py: Python<'_>) -> bool {
+        let traced = || -> usize {
+            let memory = py.import("tracemalloc").unwrap();
+            let memory = memory.call_method0("get_traced_memory").unwrap();
+            memory.get_item(0).unwrap().extract().unwrap()
+        };
+        let before = traced();
+        let blocks: Vec<_> = (0..1000).map(|_| PyBytes::new(py, &[0; 64])).collect();
+        let traces = traced() >= before + 64 * blocks.len();
+        drop(blocks);
+        traces
+    }
+
+    #[test]
+    fn tracemalloc_started_after_the_profiler_keeps_both_layers() {
+        if !in_child_process(
+            "memory::alloc::tests::tracemalloc_started_after_the_profiler_keeps_both_layers",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let tracemalloc = |method: &str| {
+                let module = py.import("tracemalloc").unwrap();
+                module.call_method0(method).unwrap();
+            };
+            let _cleanup = Cleanup::new();
+            let original = allocators();
+            let hooked = hooked(original);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), tracked());
+
+            tracemalloc("start");
+            let traced = allocators();
+            assert_ne!(traced.0, hooked.0);
+            assert_ne!(traced.1, hooked.1);
+            assert_eq!(alloc_and_free(&module), tracked());
+            assert!(tracemalloc_traces(py));
+
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+            assert_eq!(alloc_and_free(&module), []);
+            assert!(tracemalloc_traces(py));
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), traced);
+            assert_eq!(saved_allocators(), saved_over(original));
+            assert_eq!(alloc_and_free(&module), tracked());
+
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            tracemalloc("start");
+            memalloc_stop(py);
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            assert_eq!(alloc_and_free(&module), []);
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked);
+            assert_eq!(saved_allocators(), saved_over(original));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            tracemalloc("start");
+            memalloc_stop(py);
+            tracemalloc("stop");
+            assert_eq!(allocators(), hooked);
+            memalloc_stop(py);
+            assert_eq!(allocators(), original);
+        });
+    }
+
+    #[test]
+    fn tracemalloc_stopped_below_the_profiler_takes_the_hooks_out() {
+        if !in_child_process(
+            "memory::alloc::tests::tracemalloc_stopped_below_the_profiler_takes_the_hooks_out",
+            &[("PYTHONTRACEMALLOC", "1")],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let tracemalloc = py.import("tracemalloc").unwrap();
+            let is_tracing = tracemalloc.call_method0("is_tracing").unwrap();
+            assert!(is_tracing.extract::<bool>().unwrap());
+            let _cleanup = Cleanup::new();
+            let traced = allocators();
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            assert_eq!(allocators(), hooked(traced));
+            assert_eq!(saved_allocators(), saved_over(traced));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), traced);
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked(traced));
+            assert_eq!(saved_allocators(), saved_over(traced));
+
+            tracemalloc.call_method0("stop").unwrap();
+            let untraced = allocators();
+            assert_ne!(untraced.0, traced.0);
+            assert_ne!(untraced.0, hooked(traced).0);
+            assert_eq!(alloc_and_free(&module), []);
+            memalloc_stop(py);
+            assert_eq!(allocators(), untraced);
+            py.run(
+                c"blocks = [bytes(n) for n in range(2000)]\ndel blocks",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(alloc_and_free(&module), []);
+
+            memalloc_start(py, 128, 0, true).unwrap();
+            assert_eq!(allocators(), hooked(untraced));
+            assert_eq!(saved_allocators(), saved_over(untraced));
+            assert_eq!(alloc_and_free(&module), tracked());
+            memalloc_stop(py);
+            assert_eq!(allocators(), untraced);
+        });
+    }
+
+    #[cfg(Py_3_12)]
+    const LEGACY_FILE: &CStr = c"legacy_interpreter.py";
+    #[cfg(Py_3_12)]
+    const LEGACY_DEF: &CStr = c"def legacy_leaf():
+    bytes(1000)
+";
+    #[cfg(Py_3_12)]
+    const LEGACY_CALLS: &CStr = c"\n\n\n
+legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf(); legacy_leaf()
+";
+    #[cfg(Py_3_12)]
+    const OWN_GIL_FILE: &CStr = c"own_gil_interpreter.py";
+    #[cfg(Py_3_12)]
+    const OWN_GIL_SOURCE: &CStr = c"def own_gil_leaf():
+    bytes(1000)
+    [None] * 100
+for _ in range(20000):
+    own_gil_leaf()
+";
+
+    #[cfg(Py_3_12)]
+    unsafe fn new_interpreter(config: &ffi::PyInterpreterConfig) -> *mut ffi::PyThreadState {
+        let mut tstate = ptr::null_mut();
+        let status = unsafe { ffi::Py_NewInterpreterFromConfig(&mut tstate, config) };
+        assert_eq!(unsafe { ffi::PyStatus_Exception(status) }, 0);
+        tstate
+    }
+
+    #[cfg(Py_3_12)]
+    unsafe fn run_code(source: &CStr, file: &CStr, globals: *mut ffi::PyObject) {
+        unsafe {
+            let code = ffi::Py_CompileString(source.as_ptr(), file.as_ptr(), ffi::Py_file_input);
+            let result = if code.is_null() {
+                code
+            } else {
+                ffi::PyEval_EvalCode(code, globals, globals)
+            };
+            if result.is_null() {
+                ffi::PyErr_Print();
+                panic!("{file:?} failed");
+            }
+            ffi::Py_DecRef(result);
+            ffi::Py_DecRef(code);
+        }
+    }
+
+    #[cfg(Py_3_12)]
+    #[test]
+    fn hooks_track_only_the_threads_of_the_profiled_gil() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        if !in_child_process(
+            "memory::alloc::tests::hooks_track_only_the_threads_of_the_profiled_gil",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        static OWN_GIL_DONE: AtomicUsize = AtomicUsize::new(0);
+        const OWN_GIL_INTERPRETERS: usize = 3;
+        Python::attach(|py| {
+            let module = hooks_module(py);
+            let _cleanup = Cleanup::new();
+            let size: i64 = py
+                .eval(c"__import__('sys').getsizeof(bytes(1000))", None, None)
+                .unwrap()
+                .extract()
+                .unwrap();
+            let file = |file: &CStr| file.to_str().unwrap().to_owned();
+            let in_file = |file: &str, samples: &[Sample]| -> Vec<Sample> {
+                samples
+                    .iter()
+                    .filter(|(stack, _)| stack.iter().any(|(_, f, _)| f == file))
+                    .cloned()
+                    .collect()
+            };
+
+            let (defined_tx, defined) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel();
+            let legacy = std::thread::spawn(move || unsafe {
+                let tstate = new_interpreter(&ffi::_PyInterpreterConfig_LEGACY_INIT);
+                let globals = ffi::PyDict_New();
+                run_code(LEGACY_DEF, LEGACY_FILE, globals);
+                let detached = ffi::PyEval_SaveThread();
+                defined_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                ffi::PyEval_RestoreThread(detached);
+                run_code(LEGACY_CALLS, LEGACY_FILE, globals);
+                ffi::Py_DecRef(globals);
+                ffi::Py_EndInterpreter(tstate);
+            });
+            py.detach(move || defined.recv().unwrap());
+            memalloc_start(py, 128, 0, true).unwrap();
+            take_samples();
+            go.send(()).unwrap();
+            py.detach(|| legacy.join().unwrap());
+            let samples = take_samples();
+            let legacy_file = file(LEGACY_FILE);
+            let legacy_stack = vec![
+                ("<module>".to_owned(), legacy_file.clone(), 5),
+                ("legacy_leaf".to_owned(), legacy_file.clone(), 2),
+            ];
+            assert_eq!(
+                in_file(&legacy_file, &samples),
+                [(legacy_stack, vec![10, 10 * size, 0, 0])],
+                "{samples:#?}"
+            );
+
+            let (created_tx, created) = mpsc::channel();
+            let own_gil: Vec<_> = (0..OWN_GIL_INTERPRETERS)
+                .map(|_| {
+                    let created_tx = created_tx.clone();
+                    std::thread::spawn(move || unsafe {
+                        let tstate = new_interpreter(&ffi::_PyInterpreterConfig_INIT);
+                        created_tx.send(()).unwrap();
+                        let globals = ffi::PyDict_New();
+                        run_code(OWN_GIL_SOURCE, OWN_GIL_FILE, globals);
+                        ffi::Py_DecRef(globals);
+                        ffi::Py_EndInterpreter(tstate);
+                        OWN_GIL_DONE.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            py.detach(move || {
+                for _ in 0..OWN_GIL_INTERPRETERS {
+                    created.recv().unwrap();
+                }
+            });
+            let mut calls = 0;
+            while OWN_GIL_DONE.load(Ordering::SeqCst) < OWN_GIL_INTERPRETERS {
+                call(&module, "obj_malloc_site", &[1000]);
+                call(&module, "obj_free_site", &[]);
+                calls += 1;
+            }
+            py.detach(|| own_gil.into_iter().for_each(|t| t.join().unwrap()));
+            let samples = take_samples();
+            assert_eq!(in_file(&file(OWN_GIL_FILE), &samples), [], "{samples:#?}");
+            assert_eq!(
+                in_file(FILENAME, &samples),
+                [(
+                    vec![site("obj_malloc_site", 2)],
+                    vec![calls, 1000 * calls, 0, 0]
+                )],
+                "{samples:#?}"
+            );
+        });
+    }
+
+    #[cfg(Py_3_12)]
+    #[test]
+    fn hooks_pass_through_threads_without_a_thread_state() {
+        if !in_child_process(
+            "memory::alloc::tests::hooks_pass_through_threads_without_a_thread_state",
+            &[],
+        ) {
+            return;
+        }
+        let _guard = lock();
+        Python::attach(|py| {
+            let _cleanup = Cleanup::with_fake_obj_allocator(py);
+            memalloc_start(py, 128, 0, true).unwrap();
+            let tracked = unsafe { ffi::PyObject_Malloc(1000) };
+            assert!(heap::memalloc_heap_is_tracked(py, tracked));
+            unsafe { ffi::PyObject_Free(tracked) };
+            assert!(!heap::memalloc_heap_is_tracked(py, tracked));
+
+            let detached = |f: fn(usize) -> usize, block: usize| {
+                std::thread::spawn(move || {
+                    LIBC.set(true);
+                    f(block)
+                })
+                .join()
+                .unwrap()
+            };
+            let block = detached(|_| unsafe { ffi::PyObject_Malloc(1000) } as usize, 0);
+            assert_ne!(block, 0);
+            assert!(!heap::memalloc_heap_is_tracked(py, block as *mut c_void));
+            detached(
+                |block| {
+                    unsafe { ffi::PyObject_Free(block as *mut c_void) };
+                    0
+                },
+                block,
+            );
+            take_samples();
         });
     }
 }

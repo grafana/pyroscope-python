@@ -11,9 +11,11 @@ use pyroscope_python_offsets as layout;
 use pyroscope_python_resolve::{Direct, Lines, PYO3Types, Resolver};
 use pyroscope_python_unwind::{self as unwind, Frame as WalkedFrame};
 use std::ffi::{CStr, CString, c_void};
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const SOURCE: &str = include_str!("../../../scripts/tests/memalloc_stacks.py");
 
@@ -36,6 +38,50 @@ pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     take_samples();
     guard
+}
+
+pub(super) fn in_child_process(name: &str, envs: &[(&str, &str)]) -> bool {
+    const CHILD: &str = "PYROSCOPE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some_and(|test| test == name) {
+        return true;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
+    assert!(
+        status.is_some_and(|status| status.success())
+            && stdout.contains("test result: ok. 1 passed"),
+        "{name} in a child process: {status:?} (None: timed out)\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    false
 }
 
 pub(super) fn take_samples() -> Vec<Sample> {
