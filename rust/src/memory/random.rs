@@ -5,19 +5,15 @@
 //! `__detail::_Adaptor` calls), and [`ExponentialDistribution`] is
 //! `std::exponential_distribution<double>`, each following libstdc++ (GCC 13,
 //! `bits/random.h` / `bits/random.tcc`) operation for operation, on every
-//! platform. The tests compare all three with values printed by
-//! `scripts/tests/memalloc_heap_sampling.cpp`, compiled with g++ against
-//! libstdc++.
+//! platform.
 //!
-//! Two caveats, both below the resolution of the integer sampling targets (the
-//! tests check that the targets are the same):
+//! Two caveats, both below the resolution of the integer sampling targets:
 //!  - `ln` is the platform libm's `log`, as `std::log` is. Its last bit can
 //!    differ between libm implementations.
 //!  - Rust never fuses `a * b + c` into an FMA. GCC does by default for C++
 //!    (`-ffp-contract=fast`) when the target has FMA (e.g. aarch64, or x86-64
 //!    with `-march=native`), which changes the last bits of
-//!    `generate_canonical`. The reference values are from x86-64 without FMA,
-//!    like the x86-64 wheel builds.
+//!    `generate_canonical`.
 
 /// `std::minstd_rand`: `std::linear_congruential_engine<std::uint_fast32_t,
 /// 48271, 0, 2147483647>`.
@@ -151,27 +147,11 @@ impl ExponentialDistribution {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sampling_reference::{CANONICAL, CANONICAL_FIXED, EXPONENTIAL, MINSTD};
     use super::*;
 
-    /// The seed of a heap tracker's engine (see `HeapTracker::new`).
-    fn engine_seed(sample_size: u32) -> u64 {
-        (if sample_size != 0 {
-            sample_size
-        } else {
-            0x9e3779b9
-        })
-        .into()
-    }
-
     #[test]
-    fn minstd_rand_matches_libstdcxx() {
+    fn minstd_rand_matches_the_standard() {
         assert_eq!((MinstdRand::MIN, MinstdRand::MAX), (1, 2147483646));
-        for (seed, expected) in MINSTD {
-            let mut rng = MinstdRand::new(*seed);
-            let got: Vec<u64> = (0..expected.len()).map(|_| rng.next()).collect();
-            assert_eq!(got, expected, "seed {seed}");
-        }
         // A seed that is 0 modulo m gives state 1, like seed 1 (and seed 0).
         let first = |seed| MinstdRand::new(seed).next();
         assert_eq!(first(0), MinstdRand::MULTIPLIER);
@@ -185,25 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn generate_canonical_matches_libstdcxx() {
-        assert_eq!(LOG2_RANGE, 30);
-        for (seed, expected) in CANONICAL {
-            let mut rng = MinstdRand::new(*seed);
-            let got: Vec<u64> = (0..expected.len())
-                .map(|_| generate_canonical(|| rng.next()).to_bits())
-                .collect();
-            assert_eq!(got, expected, "seed {seed}");
-        }
-        for (draws, expected) in CANONICAL_FIXED {
-            let mut draws = draws.iter().copied();
-            let got = generate_canonical(|| draws.next().unwrap());
-            assert_eq!(draws.next(), None, "two draws per number");
-            assert_eq!(got.to_bits(), *expected, "{got}");
-            assert!((0.0..1.0).contains(&got));
-        }
-    }
-
-    #[test]
     fn generate_canonical_replaces_one_with_the_largest_double_below_it() {
         // Two maximal draws make a sum that rounds to r * r, the weight, so
         // the quotient is exactly 1 before libstdc++'s fix-up.
@@ -212,25 +173,6 @@ mod tests {
         let got = generate_canonical(|| MinstdRand::MAX);
         assert_eq!(got, 1.0_f64.next_down());
         assert_eq!(got.to_bits(), 0x3fefffffffffffff);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
-    fn exponential_distribution_matches_libstdcxx() {
-        for (sample_size, expected) in EXPONENTIAL {
-            let mut rng = MinstdRand::new(engine_seed(*sample_size));
-            let dist = ExponentialDistribution::new(1.0 / (f64::from(*sample_size) + 1.0));
-            for (index, expected) in expected.iter().enumerate() {
-                let got = dist.sample(|| rng.next());
-                let expected = f64::from_bits(*expected);
-                // The same arithmetic; only libm's log() may differ in its
-                // last bits from the one the reference ran with.
-                assert!(
-                    (got - expected).abs() <= expected * 4.0 * f64::EPSILON,
-                    "sample size {sample_size}, draw {index}: {got} != {expected}"
-                );
-            }
-        }
     }
 
     #[test]

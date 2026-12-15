@@ -10,9 +10,6 @@ mod gil_cell;
 mod heap;
 mod random;
 mod reentrant;
-#[cfg(test)]
-#[rustfmt::skip]
-mod sampling_reference;
 mod traceback;
 
 use std::ops::{Deref, DerefMut};

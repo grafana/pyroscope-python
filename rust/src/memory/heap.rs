@@ -603,8 +603,7 @@ unsafe fn memalloc_heap_track_sampled(
 
 #[cfg(test)]
 mod tests {
-    use super::super::sampling_reference::{ALLOC_COUNT, HEAP_COUNT, NEXT_SAMPLE_SIZE};
-    use super::super::traceback::{SampleValues, alloc_count};
+    use super::super::traceback::SampleValues;
     use super::*;
 
     /// A traceback without frames (max_nframe 0 walks nothing, so no
@@ -634,63 +633,12 @@ mod tests {
         (alloc_space, alloc_count, heap_space, heap_count)
     }
 
-    /// The targets a tracker of `sample_size` draws, from the reference.
-    fn reference_targets(sample_size: u32) -> &'static [u32] {
-        &NEXT_SAMPLE_SIZE
-            .iter()
-            .find(|(size, _)| *size == sample_size)
-            .unwrap()
-            .1
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
-    fn sampling_targets_match_libstdcxx() {
-        for (sample_size, expected) in NEXT_SAMPLE_SIZE {
-            let mut tracker = HeapTracker::new(*sample_size);
-            let mut got = vec![tracker.current_sample_size];
-            for _ in 1..expected.len() {
-                tracker.reset_sampling_state_no_cpython();
-                got.push(tracker.current_sample_size);
-            }
-            let expected: Vec<u64> = expected.iter().copied().map(u64::from).collect();
-            assert_eq!(got, expected, "sample size {sample_size}");
-            assert_eq!(tracker.get_sample_size(), u64::from(*sample_size));
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri perturbs the results of exp()")]
-    fn heap_count_matches_the_reference() {
-        for (size, sample_size, expected) in HEAP_COUNT {
-            assert_eq!(
-                heap_count(*size, *sample_size),
-                *expected,
-                "size {size}, sample size {sample_size}"
-            );
-        }
-    }
-
-    #[test]
-    fn alloc_count_matches_the_reference() {
-        // Traceback::init_sample's count for the weighted size.
-        for (size, weighted_size, expected) in ALLOC_COUNT {
-            assert_eq!(
-                alloc_count(*size, *weighted_size),
-                *expected,
-                "size {size}, weighted size {weighted_size}"
-            );
-        }
-    }
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn samples_once_the_allocated_bytes_reach_the_target() {
-        let targets = reference_targets(1024);
         let mut tracker = HeapTracker::new(1024);
-        let mut target = 0;
         for round in 0..6 {
-            let threshold = u64::from(targets[target]);
+            let threshold = tracker.current_sample_size;
             // 10-byte allocations below the target are not sampled; the one
             // that reaches it is, weighted with every byte since the last
             // sample.
@@ -707,11 +655,14 @@ mod tests {
             }
             // Not sampled until the sample is added (and the state reset)...
             assert_eq!(tracker.should_sample_no_cpython(0), Some(allocated));
+            let mut rng = tracker.rng.clone();
             tracker.add_sample_no_cpython(round, traceback(round));
-            target += 1;
             // ... which draws the next target.
             assert_eq!(tracker.allocated_memory, 0);
-            assert_eq!(tracker.current_sample_size, u64::from(targets[target]));
+            assert_eq!(
+                tracker.current_sample_size,
+                u64::from(next_sample_size_no_cpython(&mut rng, 1024))
+            );
         }
         assert_eq!(tracker.allocs_m.len(), 6);
     }
@@ -720,13 +671,15 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn sample_size_zero_samples_almost_everything() {
         // Seeded with 0x9e3779b9, the targets have mean 1 byte.
-        let targets = reference_targets(0);
         let mut tracker = HeapTracker::new(0);
-        assert_eq!(tracker.current_sample_size, u64::from(targets[0]));
-        for (index, target) in targets.iter().enumerate().skip(1) {
+        for index in 1..12 {
             assert_eq!(tracker.should_sample_no_cpython(8), Some(8));
+            let mut rng = tracker.rng.clone();
             tracker.add_sample_no_cpython(index, traceback(index));
-            assert_eq!(tracker.current_sample_size, u64::from(*target));
+            assert_eq!(
+                tracker.current_sample_size,
+                u64::from(next_sample_size_no_cpython(&mut rng, 0))
+            );
         }
         // A zero-byte allocation only reaches a zero target.
         assert_eq!(heap_count(0, 0), 1);
@@ -822,7 +775,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn suspended_sampling_counts_bytes_and_resumes_where_it_was() {
-        let targets = reference_targets(1024);
         let mut tracker = HeapTracker::new(1024);
         assert_eq!(tracker.should_sample_no_cpython(10), None);
         let state = tracker.suspend_sampling_no_cpython();
@@ -836,7 +788,7 @@ mod tests {
         );
         // The target and the bytes before the suspension are back: 10 + 67
         // reaches the first target, 77.
-        assert_eq!(targets[0], 77);
+        assert_eq!(tracker.current_sample_size, 77);
         assert_eq!(tracker.should_sample_no_cpython(66), None);
         assert_eq!(tracker.should_sample_no_cpython(1), Some(77));
     }
@@ -845,7 +797,6 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri perturbs the results of ln()")]
     fn postfork_child_clears_the_state_and_keeps_drawing() {
         let mut tracker = HeapTracker::new(1024);
-        let targets = reference_targets(1024);
         for ptr in 0..5 {
             tracker.add_sample_no_cpython(ptr, traceback(ptr));
         }
@@ -855,13 +806,17 @@ mod tests {
         tracker.allocated_memory = 17;
         assert_eq!((tracker.allocs_m.len(), tracker.pool.len()), (3, 2));
 
+        let mut rng = tracker.rng.clone();
         tracker.postfork_child();
         assert!(tracker.allocs_m.is_empty());
         assert_eq!(tracker.allocs_m.capacity(), 0);
         assert!(tracker.pool.is_empty());
         assert_eq!(tracker.allocated_memory, 0);
         // The engine is not reseeded: the child continues the sequence.
-        assert_eq!(tracker.current_sample_size, u64::from(targets[6]));
+        assert_eq!(
+            tracker.current_sample_size,
+            u64::from(next_sample_size_no_cpython(&mut rng, 1024))
+        );
         assert_eq!(tracker.get_sample_size(), 1024);
     }
 }

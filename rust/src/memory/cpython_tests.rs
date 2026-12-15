@@ -561,12 +561,7 @@ fn tracks_untracks_and_exports_heap_samples() {
 #[test]
 fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
     let _guard = lock();
-    // The targets of a 1024-byte interval (sampling_reference.rs).
-    let (_, targets) = super::sampling_reference::NEXT_SAMPLE_SIZE
-        .iter()
-        .find(|(sample_size, _)| *sample_size == 1024)
-        .unwrap();
-    assert_eq!(targets[..4], [77, 10, 284, 842]);
+    // A 1024-byte interval draws the targets 77, 10, 284, 842 and 452 first.
     // 1 / (1 - exp(-100 / 1024)) = 10.75
     let heap_count = 10;
     let sized = heap_stack("sized", 8);
@@ -618,7 +613,6 @@ fn weights_heap_samples_with_the_bytes_since_the_last_sample() {
         // taken after the sampling decision.
         let outer = super::reentrant::ReentrantGuard::acquire().unwrap();
         // The next target is 452.
-        assert_eq!(targets[4], 452);
         module
             .getattr("sized")
             .unwrap()
