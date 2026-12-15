@@ -47,6 +47,7 @@ use pyroscope_ringbuffer::{Consumer, RingBuffer};
 
 pub use layout::{OB_TYPE, PY_VERSION};
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum number of frames visited in one stack, including skipped frames.
@@ -122,7 +123,7 @@ pub fn consumer() -> Option<Consumer<'static, Frame, SLOTS, SampleMetadata>> {
 /// Errors and buffer drops retain the same count as a successfully published stack.
 pub fn handler(metadata: SampleMetadata) {
     // Signals also land on threads that never ran Python. Look the thread state up before the
-    // frame buffer exists, so that such a thread neither reserves nor zeroes it.
+    // frame buffer exists, so that such a thread does not reserve it.
     let tstate = thread_state::current();
     if tstate == 0 {
         count_error(Error::NoThreadState, metadata.count);
@@ -134,12 +135,10 @@ pub fn handler(metadata: SampleMetadata) {
 // Never inlined: the frame buffer must stay out of `handler`'s own stack frame.
 #[inline(never)]
 fn unwind_and_record(tstate: usize, metadata: SampleMetadata) {
-    // Zeroed rather than `MaybeUninit`: measured on x86-64 Linux, zeroing takes 6 to 23 ns of
-    // the 550 to 630 ns the handler spends on an 82-frame stack, and delivering the signal
-    // costs about 1.9 us. That does not pay for unsafe code here.
-    let mut frames = [Frame::default(); MAX_FRAMES];
+    // Left uninitialized: the walk writes each frame before it returns it.
+    let mut frames = [MaybeUninit::<Frame>::uninit(); MAX_FRAMES];
     // Unwind errors are counted by the unwinder. Never publish a partial stack.
-    let Ok(frames) = unwind_thread(tstate, &mut frames, metadata.count) else {
+    let Ok(frames) = unwind_uninit(tstate, &mut frames, metadata.count) else {
         return;
     };
     record_stack(frames, metadata);
@@ -220,6 +219,17 @@ pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
 }
 
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {
+    // SAFETY: `MaybeUninit<Frame>` has the layout of `Frame`, and the walk stores only
+    // initialized frames, so `frames` stays initialized.
+    let frames = unsafe { &mut *(frames as *mut [Frame] as *mut [MaybeUninit<Frame>]) };
+    unwind_uninit(tstate, frames, count)
+}
+
+fn unwind_uninit(
+    tstate: usize,
+    frames: &mut [MaybeUninit<Frame>],
+    count: usize,
+) -> Result<&[Frame], Error> {
     let result = if tstate == 0 {
         Err(Error::NoThreadState)
     } else {
@@ -248,7 +258,8 @@ fn current_frame(tstate: usize) -> Result<usize, Error> {
     Ok(frame)
 }
 
-fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+/// Returns the initialized prefix of `frames`.
+fn walk(tstate: usize, frames: &mut [MaybeUninit<Frame>]) -> Result<&[Frame], Error> {
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
     let mut frame = current_frame(tstate)?;
     let mut visited = 0;
@@ -276,10 +287,13 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
         if executable == 0 || read_usize(executable, OB_TYPE)? != code_type {
             return Err(Error::InvalidCodeType);
         }
-        *frames.get_mut(pushed).ok_or(Error::Truncated)? = Frame {
-            code: executable,
-            instr,
-        };
+        frames
+            .get_mut(pushed)
+            .ok_or(Error::Truncated)?
+            .write(Frame {
+                code: executable,
+                instr,
+            });
         pushed += 1;
         frame = previous;
     }
@@ -288,7 +302,8 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
         // 3.15 only the skipped base frame (no python code), or a null frame from a stale tstate
         return Err(Error::EmptyStack); // render as dropped in pprof instead of emtpy stack
     }
-    Ok(&frames[..pushed])
+    // SAFETY: the loop wrote `frames[..pushed]`, and the shared borrow keeps them unchanged.
+    Ok(unsafe { core::slice::from_raw_parts(frames.as_ptr().cast::<Frame>(), pushed) })
 }
 
 #[cfg(Py_3_12)]
