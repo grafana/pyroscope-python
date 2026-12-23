@@ -7,20 +7,24 @@ pub(super) const MAX_STRING_CHARS: usize = 4096;
 pub(super) const MAX_STRING_BYTES: usize = 4 * MAX_STRING_CHARS;
 
 /// `buffer` and `text` are storage for the result.
-pub(super) fn read<'a, T: Types, M: Memory>(
+pub(super) fn read<'a, T: Types>(
+    memory: impl Memory,
     address: usize,
     buffer: &'a mut [u8],
     text: &'a mut String,
 ) -> Result<&'a str, Error> {
     // Include/cpython/unicodeobject.h: PyUnicode_DATA / PyUnicode_KIND, PEP 393.
     // https://github.com/python/cpython/blob/v3.14.0/Include/cpython/unicodeobject.h
-    check_type::<M>(address, T::string())?;
-    let len = word::<M>(address, layout::UNICODE_LENGTH)?;
+    check_type(memory, address, T::string())?;
+    let len = word(memory, address, layout::UNICODE_LENGTH)?;
     if len > MAX_STRING_CHARS {
         return Err(Error::Length);
     }
     // CPython initializes only the first byte of the state. All flags are in it.
-    let state = u64::from(read_u8::<M>(address.wrapping_add(layout::UNICODE_STATE))?);
+    let state = u64::from(read_u8(
+        memory,
+        address.wrapping_add(layout::UNICODE_STATE),
+    )?);
     let kind = ((state & layout::STATE_KIND_MASK) >> layout::STATE_KIND_SHIFT) as usize;
     let ascii = state & layout::STATE_ASCII != 0;
     if !matches!(kind, 1 | 2 | 4) || (ascii && kind != 1) {
@@ -34,10 +38,10 @@ pub(super) fn read<'a, T: Types, M: Memory>(
         })
     } else {
         // PyUnicodeObject starts with PyCompactUnicodeObject, then the data pointer union.
-        word::<M>(address, layout::COMPACT_SIZE)?
+        word(memory, address, layout::COMPACT_SIZE)?
     };
     let size = len.checked_mul(kind).ok_or(Error::Length)?;
-    let bytes = copy_bytes::<M>(data, size, buffer)?;
+    let bytes = copy_bytes(memory, data, size, buffer)?;
     decode_unicode(bytes, kind, ascii, text)
 }
 
@@ -95,7 +99,7 @@ mod tests {
     #[cfg(not(miri))]
     fn read<T: Types>(address: usize) -> Result<String, Error> {
         let mut buffer = vec![0; MAX_STRING_BYTES];
-        super::read::<T, Recovering>(address, &mut buffer, &mut String::new()).map(str::to_owned)
+        super::read::<T>(Recovering, address, &mut buffer, &mut String::new()).map(str::to_owned)
     }
 
     #[test]
@@ -200,8 +204,7 @@ mod tests {
             );
             // The noncompact representation has an external canonical data buffer.
             object.resize(layout::COMPACT_SIZE + 8, 0);
-            let state =
-                word::<Recovering>(object.as_ptr() as usize, layout::UNICODE_STATE).unwrap();
+            let state = word(Recovering, object.as_ptr() as usize, layout::UNICODE_STATE).unwrap();
             put_word(
                 &mut object,
                 layout::UNICODE_STATE,

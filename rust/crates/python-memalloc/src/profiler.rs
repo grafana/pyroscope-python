@@ -57,7 +57,7 @@ pub struct Profiler {
     stacks: HashMap<Stack, StackUsage>,
     /// Grows until the profiler stops: live allocations keep indices into it.
     strings: StringTable,
-    resolver: Resolver<PYO3Types, Direct>,
+    resolver: Resolver<PYO3Types>,
     /// Storage for the unwinder, as long as the frame limit.
     frames: Vec<Frame>,
     /// The stack of the sample that is being recorded.
@@ -115,17 +115,18 @@ impl Profiler {
     /// there is always at least one frame.
     fn capture(&mut self, _attached: Python<'_>) {
         self.stack.clear();
-        // SAFETY: the thread is attached and inside of a call made by its innermost frame. Its
-        // frames and the objects they refer to stay alive and unchanged.
-        let walked = unsafe {
-            let thread = PyThreadState_GetUnchecked();
-            walk::<Direct>(thread as usize, &mut self.frames)
-        };
-        let (name, filename) = match walked {
+        // SAFETY: the thread is attached.
+        let thread = unsafe { PyThreadState_GetUnchecked() };
+        // SAFETY: only for this thread's state and frames, and the objects they refer to. The
+        // thread is inside of a call made by its innermost frame, so they stay alive and
+        // unchanged until this function returns.
+        let memory = unsafe { Direct::new() };
+        let (name, filename) = match walk(memory, thread as usize, &mut self.frames) {
             Ok(walked) => {
                 for frame in walked.frames {
-                    // SAFETY: as above.
-                    let frame = unsafe { self.resolver.resolve_frame(frame, &mut self.strings) };
+                    let frame = self
+                        .resolver
+                        .resolve_frame(memory, frame, &mut self.strings);
                     self.stack.push(frame.unwrap_or_else(|_| {
                         ResolvedFrame::new(&mut self.strings, UNKNOWN, UNKNOWN, 0)
                     }));
