@@ -3,9 +3,9 @@
 //! Walks the CPython frame chain of a thread into a caller-provided slice.
 //! No allocation, no locks, no recursion.
 //!
-//! [`walk`] is shared by the profilers. [`memory::Memory`] selects how it reads: the Signal
-//! profiler recovers from faults, a profiler that samples its own attached thread does not need
-//! to. Everything below is about the Signal profiler.
+//! [`memory::Memory`] selects how [`walk`] reads: the Signal profiler recovers from faults, a
+//! profiler that samples its own attached thread does not need to. Everything below is about the
+//! Signal profiler.
 //!
 //! The handler records only code object addresses. Names are resolved later on a normal thread
 //! using kindasafe under its recovery and source-borrow preconditions. An address alone does
