@@ -1,4 +1,3 @@
-mod ffi;
 mod http;
 mod memory;
 mod pyspy_backend;
@@ -49,9 +48,7 @@ fn at_fork_after_in_child(py: Python<'_>) -> PyResult<()> {
     // TODO: Make the signal profiler fork-safe: disarm ITIMER_PROF and SIGPROF
     // handling in the child and reset ACTIVE/HANDLED_SIGNALS without acquiring
     // mutexes that may have been held by threads that did not survive the fork.
-    memory::postfork_child();
-    encode::interner::postfork_child();
-    ffikit::stop_profilers(py);
+    memory::stop(py);
     ffikit::at_fork_after_in_child(py);
     AGENT_RUNNING.store(false, Ordering::Release);
     Ok(())
