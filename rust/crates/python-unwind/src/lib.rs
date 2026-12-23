@@ -250,9 +250,9 @@ fn current_frame(memory: impl Memory, tstate: usize) -> Result<usize, Error> {
     Ok(frame)
 }
 
-/// Writes the frames of the thread with the `PyThreadState` at `tstate`, or 0 if it has none,
-/// into `frames`. Fails for the whole stack like [`unwind`], except that it returns the
-/// innermost frames of a truncated one.
+/// Writes the frames of a thread into `frames`. `tstate` is the address of its `PyThreadState`,
+/// or 0 if it has none, which fails with [`Error::NoThreadState`]. Fails for the whole stack
+/// like [`unwind`], except that it returns the innermost frames of a truncated one.
 ///
 /// Reads the thread state, its frame chain and the code objects on the chain.
 pub fn walk(memory: impl Memory, tstate: usize, frames: &mut [Frame]) -> Result<Stack<'_>, Error> {

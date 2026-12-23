@@ -12,7 +12,9 @@
 //! TCMalloc draws samples in the same way, but its weights are more precise:
 //! https://github.com/google/tcmalloc/blob/master/docs/sampling.md. Here, as in the C++ profiler
 //! this is derived from, the weight of a large allocation also includes small ones made before
-//! it, possibly by other stacks. Only the sum over all stacks is exact.
+//! it, possibly by other stacks. Only the sum over everything that was allocated is exact. If the
+//! small ones are freed, the bytes in use of allocations about as large as the interval come out
+//! up to 30% too high.
 
 pub struct Sampler {
     /// Mean gap between samples, in bytes.
@@ -29,6 +31,7 @@ impl Sampler {
         let mut sampler = Self {
             // An interval of 0 samples every allocation but the smallest.
             mean: interval as f64 + 1.0,
+            // Every process has the same seed, as in the C++ profiler.
             random: SplitMix64(interval),
             gap: 0,
             remaining: 0,
