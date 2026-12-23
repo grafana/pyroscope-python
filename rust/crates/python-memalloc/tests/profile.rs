@@ -95,14 +95,16 @@ mod allocator {
         }
     }
 
-    /// Allocates and frees `count` blocks, with at most `held` alive at a time.
+    /// Allocates and frees `count` blocks, with at most `held` alive at a time. Every second one
+    /// is `more` bytes larger.
     #[pyfunction]
-    fn churn(count: usize, size: usize, held: usize) {
+    #[pyo3(signature = (count, size, held, more = 0))]
+    fn churn(count: usize, size: usize, held: usize, more: usize) {
         let mut blocks = vec![std::ptr::null_mut(); held];
         for index in 0..count {
             let block = &mut blocks[index % held];
             unsafe { pyo3::ffi::PyObject_Free(*block) };
-            *block = unsafe { pyo3::ffi::PyObject_Malloc(size) };
+            *block = unsafe { pyo3::ffi::PyObject_Malloc(size + index % 2 * more) };
         }
         for block in blocks {
             unsafe { pyo3::ffi::PyObject_Free(block) };
@@ -440,16 +442,18 @@ fn estimates_bytes_and_objects_from_samples() {
 def main():
     a.churn(400000, 64, 1)
     a.churn(100000, 512, 1)
+    a.churn(50000, 1500, 1, 1000)
     a.malloc(0, 10000000)
     a.leak(10000, 4096)
 ",
     );
-    // About 6200, 11750 and 6300 samples: 5 standard deviations are at most 6.3%.
-    let expected: [(_, [i64; 4]); 4] = [
+    // At least 6200 samples in each loop: 5 standard deviations are at most 6.3%.
+    let expected: [(_, [i64; 4]); 5] = [
         ("main:3", [400_000, 25_600_000, 0, 0]),
         ("main:4", [100_000, 51_200_000, 0, 0]),
-        ("main:5", [1, 10_000_000, 1, 10_000_000]),
-        ("main:6", [10_000, 40_960_000, 10_000, 40_960_000]),
+        ("main:5", [50_000, 100_000_000, 0, 0]),
+        ("main:6", [1, 10_000_000, 1, 10_000_000]),
+        ("main:7", [10_000, 40_960_000, 10_000, 40_960_000]),
     ];
     assert_eq!(stacks.len(), expected.len(), "{stacks:?}");
     for (stack, expected) in expected {
