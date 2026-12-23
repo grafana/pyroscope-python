@@ -4,6 +4,7 @@ members = [
     "crates/python-thread-state",
     "crates/python-unwind",
     "crates/python-resolve",
+    "crates/python-memalloc",
     "crates/pprof",
     "crates/ringbuffer",
     "crates/signal-timer",

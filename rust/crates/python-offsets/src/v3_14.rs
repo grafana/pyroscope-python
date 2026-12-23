@@ -9,6 +9,7 @@ pub const EXECUTABLE_TAG_BITS: usize = 3;
 pub const PREVIOUS: usize = 8;
 pub const INSTR: usize = 56;
 pub const OWNER: usize = 74;
+pub const FRAME_OWNED_BY_GENERATOR: u8 = 1;
 pub const FRAME_OWNED_BY_CSTACK: u8 = 4;
 pub const FRAME_OWNED_BY_INTERPRETER: u8 = 3;
 pub const CO_FILENAME: usize = 112;

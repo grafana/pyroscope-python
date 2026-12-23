@@ -369,10 +369,12 @@ impl From<&StringID> for FFIInternedString {
     }
 }
 
+#[derive(Clone)]
 pub struct StringTable {
     pub set: hashbrown::HashMap<StringSetKey, ()>,
 }
 
+#[derive(Clone)]
 pub struct StringSetKey {
     pub str: String,
     pub index: StringID,

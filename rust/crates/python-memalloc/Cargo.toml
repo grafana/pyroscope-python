@@ -1,0 +1,16 @@
+[package]
+name = "pyroscope-python-memalloc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+publish = false
+
+[dependencies]
+hashbrown = "0.17.1"
+pyo3.workspace = true
+pyroscope-pprof = { path = "../pprof" }
+pyroscope-python-offsets = { path = "../python-offsets" }
+thiserror = "2.0"
+
+[build-dependencies]
+pyo3-build-config.workspace = true
