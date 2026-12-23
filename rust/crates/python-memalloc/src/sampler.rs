@@ -5,10 +5,14 @@
 //! sampler draws a gap, counts allocated bytes against it, and samples the allocation that uses
 //! it up.
 //!
-//! A sample stands for everything allocated since the previous one, itself included, so its
-//! weight is that number of bytes. Weights add up to the bytes allocated, and an allocation much
-//! larger than the interval is sampled every time with about its own size. TCMalloc describes
-//! the method: https://github.com/google/tcmalloc/blob/master/docs/sampling.md
+//! The weight of a sample is the number of bytes allocated since the previous one, itself
+//! included. Weights add up to the bytes allocated, and an allocation much larger than the
+//! interval is sampled every time with about its own size.
+//!
+//! TCMalloc draws samples in the same way, but its weights are more precise:
+//! https://github.com/google/tcmalloc/blob/master/docs/sampling.md. Here, as in the C++ profiler
+//! this is derived from, the weight of a large allocation also includes small ones made before
+//! it, possibly by other stacks. Only the sum over all stacks is exact.
 
 pub struct Sampler {
     /// Mean gap between samples, in bytes.
