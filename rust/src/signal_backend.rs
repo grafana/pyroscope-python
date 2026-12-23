@@ -1,7 +1,7 @@
 use crate::{
     encode::{
         r#gen::google::Profile,
-        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, ResolvedFrame, StringTable},
+        pprof::{PProfBuilder, PySpyProfile, ResolvedFrame, StringTable},
     },
     error::{PyroscopeError, Result},
     pyspy_backend::Reporter,
@@ -122,13 +122,7 @@ impl ProfileBuffer {
             }
             self.drop_name.clear();
             write!(&mut self.drop_name, "[dropped: {reason}]").unwrap();
-            let frame = ResolvedFrame {
-                function: FunctionMirror {
-                    name: self.strings.add(&self.drop_name),
-                    filename: self.strings.add(""),
-                },
-                line: 0,
-            };
+            let frame = ResolvedFrame::new(&mut self.strings, &self.drop_name, "", 0);
             add_sample(&mut self.builder, &[frame], count);
         }
     }
@@ -342,20 +336,8 @@ pub(crate) mod tests {
     fn drop_reasons_are_single_frame_pprof_samples_with_exact_weights() {
         let mut buffer = ProfileBuffer::new();
         let frames = [
-            ResolvedFrame {
-                function: FunctionMirror {
-                    name: buffer.strings.add("work"),
-                    filename: buffer.strings.add("workload.py"),
-                },
-                line: 20,
-            },
-            ResolvedFrame {
-                function: FunctionMirror {
-                    name: buffer.strings.add("main"),
-                    filename: buffer.strings.add("workload.py"),
-                },
-                line: 10,
-            },
+            ResolvedFrame::new(&mut buffer.strings, "work", "workload.py", 20),
+            ResolvedFrame::new(&mut buffer.strings, "main", "workload.py", 10),
         ];
         add_sample(&mut buffer.builder, &frames, 40);
         add_sample(&mut buffer.builder, &frames, 60);
@@ -466,26 +448,10 @@ pub(crate) mod tests {
                 UNIX_EPOCH + Duration::from_secs(15),
             )
             .unwrap();
-            let filename = buffer.strings.add(&filename_text);
-            let name = buffer.strings.add("work");
-            let root = buffer.strings.add("main");
             let mut stack = [
-                ResolvedFrame {
-                    function: FunctionMirror {
-                        name,
-                        filename: filename.clone(),
-                    },
-                    line: -1,
-                },
-                ResolvedFrame {
-                    function: FunctionMirror {
-                        name: root,
-                        filename,
-                    },
-                    line: 10,
-                },
+                ResolvedFrame::new(&mut buffer.strings, "work", &filename_text, -1),
+                ResolvedFrame::new(&mut buffer.strings, "main", &filename_text, 10),
             ];
-            stack[0].line = -1;
             add_sample(&mut buffer.builder, &stack, 2);
             add_sample(&mut buffer.builder, &stack, 3);
             stack[0].line = 25;
@@ -559,8 +525,8 @@ pub(crate) mod tests {
                 profile.string_table,
                 [
                     "",
-                    filename_text.as_str(),
                     "work",
+                    filename_text.as_str(),
                     "main",
                     "cpu",
                     "nanoseconds"

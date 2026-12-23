@@ -24,7 +24,7 @@
 
 ## Fault recovery signal handlers
 
-- These rules are about the Signal profiler, which uses `memory::Recovering`. The memory profiler shares its unwinder and resolver but reads the frames of its own attached thread with `memory::Direct`. It must not depend on recovery handlers or install them.
+- These rules are about the Signal profiler, which uses `memory::Recovering`. A profiler that reads only the frames of its own attached thread uses `memory::Direct` instead. It must not depend on recovery handlers or install them.
 - The purpose of kindasafe reads is to read memory directly without syscalls on the successful memory-load path. Preserve this design goal: do not replace them with syscall-based memory reads or add per-read syscalls.
 - The Python stack unwinder assumes kindasafe's `SIGSEGV`/`SIGBUS` handlers remain installed after successful initialization. SDK users must ensure their application and dependencies do not change these handlers during installation or afterward, including across profiler stops/restarts.
 - Install other handlers before profiler initialization. Previously installed callbacks must support direct chaining and remain loaded.
