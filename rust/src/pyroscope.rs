@@ -308,7 +308,7 @@ impl PyroscopeAgent {
         let mut batch = Vec::with_capacity(2);
 
         if config.mem_config.enabled {
-            let pprof = memory::dump_pprof(config.mem_config.heap_sample_size, &time_range);
+            let pprof = memory::dump_pprof(&time_range);
             if let Some(pprof) = pprof {
                 batch.push(ReportBatch {
                     profile_type: "memory".to_string(),
