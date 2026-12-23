@@ -157,8 +157,12 @@ impl Profiler {
             bytes: weight,
         });
         // The chance that an allocation of this size is sampled. A sampled one stands for one over
-        // that many live allocations.
-        let chance = -(-size / self.config.interval as f64).exp_m1();
+        // that many live allocations. A division by 0 would give 1 too, but set the thread's
+        // floating-point error flag, which numpy reports as an error of its caller.
+        let chance = match self.config.interval {
+            0 => 1.0,
+            interval => -(-size / interval as f64).exp_m1(),
+        };
         self.live.insert(
             address,
             LiveAllocation {
