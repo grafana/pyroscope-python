@@ -225,10 +225,7 @@ pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
 }
 
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {
-    // SAFETY: `tstate` belongs to the calling thread, and the preconditions of recovery are
-    // the caller's, as documented by `unwind`.
-    let result = unsafe { walk::<Recovering>(tstate, frames) };
-    let result = result.and_then(|stack| match stack.truncated {
+    let result = walk(Recovering, tstate, frames).and_then(|stack| match stack.truncated {
         true => Err(Error::Truncated),
         false => Ok(stack.frames),
     });
@@ -246,25 +243,24 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
 }
 
 #[inline(always)]
-fn current_frame<M: Memory>(tstate: usize) -> Result<usize, Error> {
-    let frame = read_usize::<M>(tstate, layout::THREAD_FRAME)?;
+fn current_frame(memory: impl Memory, tstate: usize) -> Result<usize, Error> {
+    let frame = read_usize(memory, tstate, layout::THREAD_FRAME)?;
     #[cfg(not(Py_3_13))]
-    let frame = read_usize::<M>(frame, layout::CFRAME_FRAME)?;
+    let frame = read_usize(memory, frame, layout::CFRAME_FRAME)?;
     Ok(frame)
 }
 
-/// Writes the frames of the thread with the state `tstate` into `frames`. Fails for the whole
-/// stack like [`unwind`], except that it returns the innermost frames of a truncated one.
+/// Writes the frames of the thread with the `PyThreadState` at `tstate`, or 0 if it has none,
+/// into `frames`. Fails for the whole stack like [`unwind`], except that it returns the
+/// innermost frames of a truncated one.
 ///
-/// # Safety
-/// `tstate` must be 0 or the calling thread's `PyThreadState`. Reading it, its frame chain and
-/// the code objects on the chain must meet the requirements of `M`.
-pub unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<Stack<'_>, Error> {
+/// Reads the thread state, its frame chain and the code objects on the chain.
+pub fn walk(memory: impl Memory, tstate: usize, frames: &mut [Frame]) -> Result<Stack<'_>, Error> {
     if tstate == 0 {
         return Err(Error::NoThreadState);
     }
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
-    let mut frame = current_frame::<M>(tstate)?;
+    let mut frame = current_frame(memory, tstate)?;
     let mut visited = 0;
     let mut pushed = 0;
     let mut truncated = false;
@@ -274,10 +270,10 @@ pub unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<Sta
             break;
         }
         visited += 1;
-        let previous = read_usize::<M>(frame, layout::PREVIOUS)?;
+        let previous = read_usize(memory, frame, layout::PREVIOUS)?;
         #[cfg(Py_3_12)]
         {
-            let owner = read_u8::<M>(frame, layout::OWNER)?;
+            let owner = read_u8(memory, frame, layout::OWNER)?;
             if owner > MAX_OWNER {
                 return Err(Error::InvalidFrameOwner);
             }
@@ -286,10 +282,10 @@ pub unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<Sta
                 continue;
             }
         }
-        let executable = read_usize::<M>(frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
-        let instr = read_usize::<M>(frame, layout::INSTR)?;
+        let executable = read_usize(memory, frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
+        let instr = read_usize(memory, frame, layout::INSTR)?;
 
-        if executable == 0 || read_usize::<M>(executable, OB_TYPE)? != code_type {
+        if executable == 0 || read_usize(memory, executable, OB_TYPE)? != code_type {
             return Err(Error::InvalidCodeType);
         }
         let Some(slot) = frames.get_mut(pushed) else {
@@ -316,21 +312,16 @@ pub unsafe fn walk<M: Memory>(tstate: usize, frames: &mut [Frame]) -> Result<Sta
 
 #[cfg(Py_3_12)]
 #[inline(always)]
-fn read_u8<M: Memory>(base: usize, offset: usize) -> Result<u8, Error> {
-    // SAFETY: a field of the calling thread's frame chain. The callers of `walk` meet the
-    // requirements of `M`.
-    unsafe { M::u8(base.wrapping_add(offset)) }.map_err(|_| Error::Read)
+fn read_u8(memory: impl Memory, base: usize, offset: usize) -> Result<u8, Error> {
+    memory
+        .u8(base.wrapping_add(offset))
+        .map_err(|_| Error::Read)
 }
 
 #[inline(always)]
-fn read_usize<M: Memory>(base: usize, offset: usize) -> Result<usize, Error> {
-    // SAFETY: these are pointer-sized fields of the calling thread's retained frame
-    // chain/code objects, under the runtime ownership assumptions documented at crate level,
-    // or words of its TCB, DTV and TLS blocks, which belong to the calling thread.
-    // No Rust reference to source memory is created. The callers of `walk` meet the
-    // requirements of `M`. For `Recovering`, recovery initialization, preserved handlers, and
-    // unblocked recovery signals are caller preconditions documented at crate level.
-    unsafe { M::u64(base.wrapping_add(offset)) }
+fn read_usize(memory: impl Memory, base: usize, offset: usize) -> Result<usize, Error> {
+    memory
+        .u64(base.wrapping_add(offset))
         .map(|word| word as usize)
         .map_err(|_| Error::Read)
 }
@@ -531,7 +522,8 @@ mod tests {
 
             // `walk` returns the innermost frames of a truncated stack.
             // SAFETY: the synthetic state, frames and code object are alive.
-            let stack = unsafe { walk::<Direct>(tstate, &mut output[..10]) };
+            let memory = unsafe { Direct::new() };
+            let stack = walk(memory, tstate, &mut output[..10]);
             let expected = Stack {
                 frames: &expected[..10],
                 truncated: true,
@@ -549,7 +541,8 @@ mod tests {
         set(&mut frame, layout::PREVIOUS, address);
         with_thread_state(address, |tstate| {
             // SAFETY: the synthetic state and frame are alive.
-            let stack = unsafe { walk::<Direct>(tstate, &mut []) };
+            let memory = unsafe { Direct::new() };
+            let stack = walk(memory, tstate, &mut []);
             let expected = Stack {
                 frames: &[],
                 truncated: true,
@@ -562,25 +555,19 @@ mod tests {
     fn address_overflows_are_recovered_as_read_errors() {
         init();
         for offset in [0, 1] {
-            assert_eq!(
-                read_usize::<Recovering>(usize::MAX, offset),
-                Err(Error::Read)
-            );
+            assert_eq!(read_usize(Recovering, usize::MAX, offset), Err(Error::Read));
             #[cfg(Py_3_12)]
-            assert_eq!(read_u8::<Recovering>(usize::MAX, offset), Err(Error::Read));
+            assert_eq!(read_u8(Recovering, usize::MAX, offset), Err(Error::Read));
         }
         let value = 0x8123_4567_89ab_cdefusize;
         assert_eq!(
-            read_usize::<Recovering>(&raw const value as usize, 0),
+            read_usize(Recovering, &raw const value as usize, 0),
             Ok(value)
         );
         #[cfg(Py_3_12)]
         {
             let value = 0xffu8;
-            assert_eq!(
-                read_u8::<Recovering>(&raw const value as usize, 0),
-                Ok(value)
-            );
+            assert_eq!(read_u8(Recovering, &raw const value as usize, 0), Ok(value));
         }
     }
 
