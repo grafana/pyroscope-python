@@ -1,7 +1,7 @@
 use crate::{
     encode::{
         r#gen::google::Profile,
-        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, StringTable, ffi::FFIFrame},
+        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, ResolvedFrame, StringTable},
     },
     error::{PyroscopeError, Result},
     pyspy_backend::Reporter,
@@ -122,9 +122,11 @@ impl ProfileBuffer {
             }
             self.drop_name.clear();
             write!(&mut self.drop_name, "[dropped: {reason}]").unwrap();
-            let frame = FFIFrame {
-                function_name: (&self.strings.add(&self.drop_name)).into(),
-                file_name: (&self.strings.add("")).into(),
+            let frame = ResolvedFrame {
+                function: FunctionMirror {
+                    name: self.strings.add(&self.drop_name),
+                    filename: self.strings.add(""),
+                },
                 line: 0,
             };
             add_sample(&mut self.builder, &[frame], count);
@@ -159,17 +161,9 @@ impl ProfileBuffer {
     }
 }
 
-fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[FFIFrame], count: usize) {
+fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[ResolvedFrame], count: usize) {
     builder.add_sample(
-        frames.iter().map(|frame| {
-            (
-                FunctionMirror {
-                    name: (&frame.function_name).into(),
-                    filename: (&frame.file_name).into(),
-                },
-                i64::from(frame.line.max(0)),
-            )
-        }),
+        frames.iter().cloned(),
         [i64::try_from(count).unwrap_or(i64::MAX)],
     );
 }
@@ -296,7 +290,7 @@ pub(crate) mod tests {
 
     #[cfg(not(miri))]
     pub(crate) fn profile_for_resolved_stack(
-        frames: &[FFIFrame],
+        frames: &[ResolvedFrame],
         strings: StringTable,
         counts: &[usize],
     ) -> Profile {
@@ -348,14 +342,18 @@ pub(crate) mod tests {
     fn drop_reasons_are_single_frame_pprof_samples_with_exact_weights() {
         let mut buffer = ProfileBuffer::new();
         let frames = [
-            FFIFrame {
-                function_name: (&buffer.strings.add("work")).into(),
-                file_name: (&buffer.strings.add("workload.py")).into(),
+            ResolvedFrame {
+                function: FunctionMirror {
+                    name: buffer.strings.add("work"),
+                    filename: buffer.strings.add("workload.py"),
+                },
                 line: 20,
             },
-            FFIFrame {
-                function_name: (&buffer.strings.add("main")).into(),
-                file_name: (&buffer.strings.add("workload.py")).into(),
+            ResolvedFrame {
+                function: FunctionMirror {
+                    name: buffer.strings.add("main"),
+                    filename: buffer.strings.add("workload.py"),
+                },
                 line: 10,
             },
         ];
@@ -472,14 +470,18 @@ pub(crate) mod tests {
             let name = buffer.strings.add("work");
             let root = buffer.strings.add("main");
             let mut stack = [
-                FFIFrame {
-                    function_name: (&name).into(),
-                    file_name: (&filename).into(),
+                ResolvedFrame {
+                    function: FunctionMirror {
+                        name,
+                        filename: filename.clone(),
+                    },
                     line: -1,
                 },
-                FFIFrame {
-                    function_name: (&root).into(),
-                    file_name: (&filename).into(),
+                ResolvedFrame {
+                    function: FunctionMirror {
+                        name: root,
+                        filename,
+                    },
                     line: 10,
                 },
             ];
