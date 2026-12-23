@@ -5,12 +5,11 @@
 
 use pyo3::ffi::{PyMem_GetAllocator, PyMem_SetAllocator, PyMemAllocatorDomain, PyMemAllocatorEx};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use pyroscope_pprof::TimeRange;
 use pyroscope_pprof::proto::Profile;
 use pyroscope_python_memalloc::{Config, MAX_FRAMES, StartError, snapshot, start, stop};
 use std::collections::BTreeMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
@@ -123,15 +122,10 @@ fn serialize() -> MutexGuard<'static, ()> {
 
 /// Runs `source` without profiling it and returns its `main` function.
 fn load<'py>(py: Python<'py>, source: &CStr) -> Bound<'py, PyAny> {
-    let globals = PyDict::new(py);
+    let module = PyModule::from_code(py, source, c"test.py", c"test").unwrap();
     let functions = pyo3::wrap_pymodule!(allocator)(py);
-    globals.set_item("a", functions).unwrap();
-    let builtins = py.import("builtins").unwrap();
-    let code = builtins
-        .call_method1("compile", (source, "test.py", "exec"))
-        .unwrap();
-    builtins.call_method1("exec", (code, &globals)).unwrap();
-    globals.get_item("main").unwrap().unwrap()
+    module.setattr("a", functions).unwrap();
+    module.getattr("main").unwrap()
 }
 
 /// `alloc_objects`, `alloc_space`, `inuse_objects` and `inuse_space` of each stack. A stack is
@@ -145,6 +139,7 @@ fn take(py: Python<'_>, config: Config) -> Stacks {
     let Some(profile) = snapshot.into_profile(&time_range) else {
         return Stacks::new();
     };
+    assert!(!profile.sample.is_empty());
     let strings = &profile.string_table;
     let types = profile.sample_type.iter().chain(&profile.period_type);
     let types: Vec<_> = types
@@ -189,15 +184,31 @@ fn expected<const N: usize>(stacks: [(&str, [i64; 4]); N]) -> Stacks {
     BTreeMap::from(entries)
 }
 
-/// Profiles one call of `source`'s `main` function.
+fn allocator_of(domain: PyMemAllocatorDomain) -> PyMemAllocatorEx {
+    let mut allocator = MaybeUninit::uninit();
+    // SAFETY: `PyMem_GetAllocator` writes the whole struct.
+    unsafe {
+        PyMem_GetAllocator(domain, allocator.as_mut_ptr());
+        allocator.assume_init()
+    }
+}
+
+/// Profiles one call of `source`'s `main` function. Checks that the hooks are uninstalled.
 fn profile(config: Config, source: &CStr) -> Stacks {
     let _guard = serialize();
+    let domains = [
+        PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
+        PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
+    ];
+    let allocators = || domains.map(|domain| allocator_of(domain).ctx);
     Python::attach(|py| {
         let main = load(py, source);
+        let original = allocators();
         start(py, config).unwrap();
         let result = main.call0();
         let stacks = take(py, config);
         stop(py);
+        assert_eq!(allocators(), original);
         result.unwrap();
         stacks
     })
@@ -205,8 +216,13 @@ fn profile(config: Config, source: &CStr) -> Stacks {
 
 #[test]
 fn records_complete_stacks() {
+    // As deep as the deepest stack.
+    let config = Config {
+        max_frames: 4,
+        ..EXACT
+    };
     let stacks = profile(
-        EXACT,
+        config,
         cr#"
 def main():
     a.malloc(0, 1000)
@@ -307,23 +323,6 @@ for _ in range(700):
 }
 
 #[test]
-fn records_a_stack_as_deep_as_the_frame_limit() {
-    let source = c"
-def main():
-    leaf()
-
-def leaf():
-    a.malloc(0, 1000)
-";
-    let config = Config {
-        max_frames: 2,
-        ..EXACT
-    };
-    let expected = expected([("main:3 leaf:6", [1, 1000, 1, 1000])]);
-    assert_eq!(profile(config, source), expected);
-}
-
-#[test]
 fn accounts_for_every_way_to_allocate_and_free() {
     let _guard = serialize();
     Python::attach(|py| {
@@ -395,7 +394,7 @@ def main():
         mem_domain: true,
         ..EXACT
     };
-    let expected = if cfg!(Py_3_12) {
+    let expected = if Python::attach(|py| py.version_info()) >= (3, 12) {
         expected([
             ("main:3", [1, 1000, 1, 1000]),
             object,
@@ -466,6 +465,70 @@ def main():
     }
 }
 
+/// The weight of a sample includes other allocations before it. The number of objects must not.
+#[test]
+fn estimates_objects_next_to_smaller_ones() {
+    let config = Config {
+        interval: 4096,
+        ..EXACT
+    };
+    let stacks = profile(
+        config,
+        c"
+rounds = iter([None] * 20000)
+
+def main():
+    for _ in rounds:
+        a.churn(64, 256, 1)
+        a.churn(1, 4096, 1)
+",
+    );
+    let stacks: Vec<_> = stacks
+        .iter()
+        .map(|(stack, values)| (stack.as_str(), values))
+        .collect();
+    let [("main:6", small), ("main:7", large)] = stacks[..] else {
+        panic!("{stacks:?}");
+    };
+    // 5 standard deviations are 2.7% of the large ones.
+    assert!(small[0].abs_diff(1_280_000) < 38_400, "{stacks:?}");
+    assert!(large[0].abs_diff(20_000) < 600, "{stacks:?}");
+    // All but what was allocated after the last sample.
+    assert!(
+        (small[1] + large[1]).abs_diff(409_600_000) < 100_000,
+        "{stacks:?}"
+    );
+}
+
+/// numpy reports the errors that it finds on its thread, whoever made them.
+#[test]
+fn sets_no_floating_point_error_flag() {
+    unsafe extern "C" {
+        safe fn feclearexcept(errors: c_int) -> c_int;
+        safe fn fetestexcept(errors: c_int) -> c_int;
+    }
+    // FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW and FE_UNDERFLOW.
+    let errors = match cfg!(target_arch = "x86_64") {
+        true => 0b11101,
+        false => 0b1111,
+    };
+    for interval in [0, 1, 4096] {
+        let config = Config { interval, ..EXACT };
+        feclearexcept(errors);
+        // Only an empty block that follows a sample can be sampled.
+        let stacks = profile(
+            config,
+            c"
+def main():
+    for _ in range(200):
+        a.leak(1, 100)
+        a.leak(1, 0)
+",
+        );
+        assert_eq!(fetestexcept(errors), 0, "{interval}: {stacks:?}");
+    }
+}
+
 #[test]
 fn rejects_invalid_starts() {
     let _guard = serialize();
@@ -488,43 +551,6 @@ fn rejects_invalid_starts() {
         stop(py);
         stop(py);
         assert!(snapshot(py).is_none());
-    });
-}
-
-fn allocator_of(domain: PyMemAllocatorDomain) -> PyMemAllocatorEx {
-    let mut allocator = MaybeUninit::uninit();
-    // SAFETY: `PyMem_GetAllocator` writes the whole struct.
-    unsafe {
-        PyMem_GetAllocator(domain, allocator.as_mut_ptr());
-        allocator.assume_init()
-    }
-}
-
-#[test]
-fn hooks_only_the_requested_domains_and_restores_them() {
-    use PyMemAllocatorDomain::{PYMEM_DOMAIN_MEM, PYMEM_DOMAIN_OBJ};
-    let _guard = serialize();
-    Python::attach(|py| {
-        let malloc = || {
-            [PYMEM_DOMAIN_OBJ, PYMEM_DOMAIN_MEM].map(|domain| {
-                let allocator = allocator_of(domain);
-                (allocator.ctx, allocator.malloc.map(|f| f as usize))
-            })
-        };
-        let original = malloc();
-        for mem_domain in [false, true] {
-            let config = Config {
-                mem_domain,
-                ..EXACT
-            };
-            start(py, config).unwrap();
-            let hooks = malloc();
-            stop(py);
-            assert_ne!(hooks[0], original[0]);
-            let hooked = hooks[1] != original[1];
-            assert_eq!(hooked, mem_domain && cfg!(Py_3_12));
-            assert_eq!(malloc(), original);
-        }
     });
 }
 

@@ -12,6 +12,3 @@ pyroscope-pprof = { path = "../pprof" }
 pyroscope-python-resolve = { path = "../python-resolve" }
 pyroscope-python-unwind = { path = "../python-unwind" }
 thiserror = "2.0"
-
-[build-dependencies]
-pyo3-build-config.workspace = true

@@ -71,7 +71,7 @@ pub fn start(py: Python<'_>, mut config: Config) -> Result<(), StartError> {
     if config.interval > u32::MAX.into() {
         return Err(StartError::Interval);
     }
-    config.mem_domain &= cfg!(Py_3_12);
+    config.mem_domain &= py.version_info() >= (3, 12);
     let mut state = STATE.get(py).borrow_mut();
     if state.is_some() {
         return Err(StartError::AlreadyRunning);
