@@ -5,6 +5,8 @@ pub mod proto;
 mod time_range;
 pub use time_range::TimeRange;
 
+use crate::ffi::FFIInternedString;
+use crate::ffi::{FFIFrame, FFISampleValues};
 use crate::proto::{Function, Label, Line, Location, Profile, Sample, ValueType};
 use hashbrown::hash_map::EntryRef;
 use std::borrow::Borrow;
@@ -28,6 +30,11 @@ pub trait ProfileKind {
     );
 }
 
+/// A kind whose samples are given as `FFISampleValues`.
+pub trait FfiProfileKind: ProfileKind {
+    fn value_slots(values: &FFISampleValues) -> Self::Values;
+}
+
 pub struct MemoryProfile;
 pub struct PySpyProfile;
 
@@ -35,8 +42,8 @@ pub struct PProfBuilder<K: ProfileKind> {
     profile: Profile,
     functions: HashMap<FunctionMirror, u64>,
     locations: HashMap<LocationMirror, u64>,
-    samples: hashbrown::HashMap<Vec<u64>, K::Values>,
-    locations_scratch: Vec<u64>,
+    ffi_samples: hashbrown::HashMap<Vec<u64>, K::Values>,
+    ffi_locations_scratch: Vec<u64>,
 }
 #[derive(Hash, PartialEq, Eq, Clone)]
 pub struct LocationMirror {
@@ -48,24 +55,6 @@ pub struct LocationMirror {
 pub struct FunctionMirror {
     pub name: StringID,
     pub filename: StringID,
-}
-
-/// One frame of a stack whose names are in a [`StringTable`].
-#[derive(Hash, PartialEq, Eq, Clone)]
-pub struct ResolvedFrame {
-    pub function: FunctionMirror,
-    /// Not positive if the line is unknown.
-    pub line: i32,
-}
-
-impl ResolvedFrame {
-    pub fn new(strings: &mut StringTable, name: &str, filename: &str, line: i32) -> Self {
-        let function = FunctionMirror {
-            name: strings.add(name),
-            filename: strings.add(filename),
-        };
-        Self { function, line }
-    }
 }
 
 impl ProfileKind for MemoryProfile {
@@ -99,6 +88,17 @@ impl ProfileKind for MemoryProfile {
     }
 }
 
+impl FfiProfileKind for MemoryProfile {
+    fn value_slots(values: &FFISampleValues) -> Self::Values {
+        [
+            values.alloc_count as i64,
+            values.alloc_space as i64,
+            values.heap_count as i64,
+            values.heap_space as i64,
+        ]
+    }
+}
+
 impl ProfileKind for PySpyProfile {
     type Values = [i64; 1];
     type PeriodConfig = u32;
@@ -127,8 +127,8 @@ impl<K: ProfileKind> PProfBuilder<K> {
         PProfBuilder {
             functions: HashMap::new(),
             locations: HashMap::new(),
-            samples: hashbrown::HashMap::new(),
-            locations_scratch: Vec::new(),
+            ffi_samples: hashbrown::HashMap::new(),
+            ffi_locations_scratch: Vec::new(),
             profile: Profile {
                 sample_type: vec![],
                 sample: vec![],
@@ -150,7 +150,7 @@ impl<K: ProfileKind> PProfBuilder<K> {
 
     /// Finish an owned profile, including an empty profile's type and time metadata.
     pub fn into_profile(mut self, strings: StringTable) -> Profile {
-        self.flush_samples();
+        self.flush_ffi_samples();
         self.profile.string_table = strings.into_pprof_table();
         self.profile
     }
@@ -167,9 +167,9 @@ impl<K: ProfileKind> PProfBuilder<K> {
         K::set_profile_type(&mut self.profile, strings, period);
     }
 
-    fn flush_samples(&mut self) {
-        self.profile.sample.reserve(self.samples.len());
-        for (location_id, value) in self.samples.drain() {
+    fn flush_ffi_samples(&mut self) {
+        self.profile.sample.reserve(self.ffi_samples.len());
+        for (location_id, value) in self.ffi_samples.drain() {
             self.profile.sample.push(Sample {
                 location_id,
                 value: value.as_ref().to_vec(),
@@ -228,15 +228,15 @@ impl<K: ProfileKind> PProfBuilder<K> {
         self.profile.duration_nanos = 0;
         self.locations.clear();
         self.functions.clear();
-        self.samples.clear();
-        self.locations_scratch.clear();
+        self.ffi_samples.clear();
+        self.ffi_locations_scratch.clear();
     }
     pub fn take_profile_and_reset(
         &mut self,
         st: &StringTable,
         time_range: &TimeRange,
     ) -> Option<Profile> {
-        self.flush_samples();
+        self.flush_ffi_samples();
         if self.profile.sample.is_empty() {
             self.reset();
             return None;
@@ -252,20 +252,19 @@ impl<K: ProfileKind> PProfBuilder<K> {
     /// for a previously unseen stack. Callers may reuse their frame storage immediately.
     pub fn add_sample(
         &mut self,
-        frames: impl IntoIterator<Item = ResolvedFrame>,
+        frames: impl IntoIterator<Item = (FunctionMirror, i64)>,
         sample_values: K::Values,
     ) {
-        let mut location_ids = std::mem::take(&mut self.locations_scratch);
+        let mut location_ids = std::mem::take(&mut self.ffi_locations_scratch);
         location_ids.clear();
         let frames = frames.into_iter();
         location_ids.reserve(frames.size_hint().0);
-        for frame in frames {
-            let function_id = self.add_function_mirror(frame.function);
-            let line = frame.line.max(0).into();
+        for (function, line) in frames {
+            let function_id = self.add_function_mirror(function);
             location_ids.push(self.add_location_mirror(LocationMirror { function_id, line }));
         }
 
-        match self.samples.entry_ref(location_ids.as_slice()) {
+        match self.ffi_samples.entry_ref(location_ids.as_slice()) {
             EntryRef::Occupied(mut entry) => {
                 let accumulated = entry.get_mut().as_mut();
                 for (accumulated, value) in accumulated.iter_mut().zip(sample_values.as_ref()) {
@@ -276,7 +275,24 @@ impl<K: ProfileKind> PProfBuilder<K> {
                 entry.insert_entry_with_key(location_ids.clone(), sample_values);
             }
         }
-        self.locations_scratch = location_ids;
+        self.ffi_locations_scratch = location_ids;
+    }
+}
+
+impl<K: FfiProfileKind> PProfBuilder<K> {
+    pub fn add_ffi_sample(&mut self, frames: &[FFIFrame], values: &FFISampleValues) {
+        self.add_sample(
+            frames.iter().map(|f| {
+                (
+                    FunctionMirror {
+                        name: (&f.function_name).into(),
+                        filename: (&f.file_name).into(),
+                    },
+                    f.line as i64,
+                )
+            }),
+            K::value_slots(values),
+        );
     }
 }
 
@@ -329,6 +345,18 @@ impl StringID {
         assert!(id < u32::MAX as usize);
         let id: u32 = id as u32;
         Self { index: id }
+    }
+}
+
+impl From<&FFIInternedString> for StringID {
+    fn from(value: &FFIInternedString) -> Self {
+        Self { index: value.index }
+    }
+}
+
+impl From<&StringID> for FFIInternedString {
+    fn from(value: &StringID) -> Self {
+        Self { index: value.index }
     }
 }
 
@@ -434,62 +462,104 @@ impl StringTable {
     }
 }
 
+pub mod ffi {
+    use std::ffi::c_int;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(C)]
+    pub struct FFIFrame {
+        pub function_name: FFIInternedString,
+        pub file_name: FFIInternedString,
+        pub line: c_int,
+    }
+
+    #[repr(C)]
+    pub struct FFISampleValues {
+        pub alloc_space: usize,
+        pub alloc_count: usize,
+        pub heap_space: usize,
+        pub heap_count: usize,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(C)]
+    pub struct FFIInternedString {
+        pub index: u32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::ffi::{FFIFrame, FFIInternedString, FFISampleValues};
     use super::{
-        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, PySpyProfile, ResolvedFrame,
-        StringID, StringTable,
+        FunctionMirror, LocationMirror, MemoryProfile, PProfBuilder, StringID, StringTable,
     };
     use crate::TimeRange;
     use std::time::{Duration, UNIX_EPOCH};
 
-    fn frame(name: u32, filename: u32, line: i32) -> ResolvedFrame {
-        let function = FunctionMirror {
-            name: StringID { index: name },
-            filename: StringID { index: filename },
-        };
-        ResolvedFrame { function, line }
+    fn frame(function_name: u32, file_name: u32, line: i32) -> FFIFrame {
+        FFIFrame {
+            function_name: FFIInternedString {
+                index: function_name,
+            },
+            file_name: FFIInternedString { index: file_name },
+            line,
+        }
+    }
+
+    fn values(
+        heap_space: usize,
+        heap_count: usize,
+        alloc_space: usize,
+        alloc_count: usize,
+    ) -> FFISampleValues {
+        FFISampleValues {
+            heap_space,
+            heap_count,
+            alloc_space,
+            alloc_count,
+        }
     }
 
     #[test]
-    fn equal_stacks_are_accumulated_element_wise() {
+    fn equal_ffi_stacks_are_accumulated_element_wise() {
         let mut builder = PProfBuilder::<MemoryProfile>::new();
         let frames = [frame(1, 2, 10), frame(3, 4, 20)];
 
-        builder.add_sample(frames.clone(), [2, 100, 0, 0]);
-        builder.add_sample(frames.clone(), [0, 0, 4, 300]);
+        builder.add_ffi_sample(&frames, &values(0, 0, 100, 2));
+        builder.add_ffi_sample(&frames, &values(300, 4, 0, 0));
 
-        assert_eq!(builder.samples.len(), 1);
+        assert_eq!(builder.ffi_samples.len(), 1);
         assert!(builder.profile.sample.is_empty());
 
-        builder.flush_samples();
+        builder.flush_ffi_samples();
 
         assert_eq!(builder.profile.sample.len(), 1);
         assert_eq!(builder.profile.sample[0].value, vec![2, 100, 4, 300]);
     }
 
-    /// take_profile_and_reset mem::takes the profile, so the Signal profiler
-    /// re-sets the sample types every window. Assigning rather than pushing
-    /// them is what keeps that idempotent.
+    /// take_profile_and_reset mem::takes the profile, so the dump path re-sets
+    /// the sample types every window. Assigning rather than pushing them is
+    /// what keeps that idempotent.
     #[test]
-    fn profile_type_is_idempotent() {
-        let mut builder = PProfBuilder::<PySpyProfile>::new();
+    fn memory_profile_type_is_idempotent() {
+        let mut builder = PProfBuilder::<MemoryProfile>::new();
         let mut strings = StringTable::new();
 
-        builder.set_profile_type(&mut strings, 100);
-        builder.set_profile_type(&mut strings, 100);
+        builder.set_profile_type(&mut strings, 512 * 1024);
+        builder.set_profile_type(&mut strings, 512 * 1024);
 
-        assert_eq!(builder.profile.sample_type.len(), 1);
-        assert_eq!(builder.profile.period, 10_000_000);
+        assert_eq!(builder.profile.sample_type.len(), 4);
+        assert_eq!(builder.profile.period, 512 * 1024);
     }
 
     #[test]
-    fn distinct_stacks_remain_distinct() {
+    fn distinct_ffi_stacks_remain_distinct() {
         let mut builder = PProfBuilder::<MemoryProfile>::new();
 
-        builder.add_sample([frame(1, 2, 10)], [1, 100, 0, 0]);
-        builder.add_sample([frame(1, 2, 20)], [2, 200, 0, 0]);
-        builder.flush_samples();
+        builder.add_ffi_sample(&[frame(1, 2, 10)], &values(0, 0, 100, 1));
+        builder.add_ffi_sample(&[frame(1, 2, 20)], &values(0, 0, 200, 2));
+        builder.flush_ffi_samples();
 
         assert_eq!(builder.profile.sample.len(), 2);
         let mut sample_values: Vec<_> = builder
@@ -509,7 +579,7 @@ mod tests {
         let time_range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap();
 
         builder.set_profile_type(&mut strings, 512 * 1024);
-        builder.add_sample([frame(1, 2, 10)], [1, 100, 2, 300]);
+        builder.add_ffi_sample(&[frame(1, 2, 10)], &values(300, 2, 100, 1));
 
         let profile = builder
             .take_profile_and_reset(&strings, &time_range)
@@ -528,14 +598,14 @@ mod tests {
     }
 
     #[test]
-    fn reset_discards_accumulated_samples() {
+    fn reset_discards_accumulated_ffi_samples() {
         let mut builder = PProfBuilder::<MemoryProfile>::new();
         let frames = [frame(1, 2, 10)];
 
-        builder.add_sample(frames.clone(), [1, 100, 0, 0]);
+        builder.add_ffi_sample(&frames, &values(0, 0, 100, 1));
         builder.reset();
-        builder.add_sample(frames.clone(), [2, 200, 0, 0]);
-        builder.flush_samples();
+        builder.add_ffi_sample(&frames, &values(0, 0, 200, 2));
+        builder.flush_ffi_samples();
 
         assert_eq!(builder.profile.sample.len(), 1);
         assert_eq!(builder.profile.sample[0].value, vec![2, 200, 0, 0]);
@@ -566,9 +636,35 @@ mod tests {
     }
 
     #[test]
+    fn take_profile_and_reset_leaves_the_string_table_intact() {
+        let mut builder = PProfBuilder::<MemoryProfile>::new();
+        let mut strings = StringTable::new();
+        let time_range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+
+        let kept = strings.add("some.module:some_function");
+        let len_before = strings.set.len();
+
+        builder.set_profile_type(&mut strings, 512 * 1024);
+        builder.add_ffi_sample(&[frame(kept.index, 2, 10)], &values(300, 2, 100, 1));
+        builder
+            .take_profile_and_reset(&strings, &time_range)
+            .expect("a profile with one sample");
+
+        // The table only ever grows here. set_memory_profile_type adds seven
+        // distinct strings -- alloc_objects, alloc_space, inuse_objects,
+        // inuse_space, count, bytes, space -- with "count" and "bytes" reused
+        // across the four value types rather than re-added.
+        assert_eq!(strings.set.len(), len_before + 7);
+        assert_eq!(strings.add("some.module:some_function").index, kept.index);
+    }
+
+    #[test]
     fn functions_dedupe_on_name_and_filename_while_locations_keep_the_line() {
-        // Callers pass a name, a file name and a line for every frame, and rely
-        // on add_function_mirror deduping on exactly (name, filename).
+        // This is the guarantee that replaces Datadog::intern_function. The
+        // renderer no longer interns functions or caches function ids; it just
+        // pushes (name_id, file_id, line) and relies on add_function_mirror
+        // deduping on exactly (name, filename) -- upstream's key, modulo
+        // system_name, which both sides leave empty.
         let mut builder = PProfBuilder::<MemoryProfile>::new();
 
         let a = builder.add_function_mirror(FunctionMirror {
