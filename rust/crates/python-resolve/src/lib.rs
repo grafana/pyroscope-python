@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use pyroscope_pprof::{FunctionMirror, ResolvedFrame, StringTable};
+use pyroscope_pprof::{StringTable, ffi::FFIFrame};
 use pyroscope_python_unwind::memory::{Memory, ReadMemError, Recovering};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
 
@@ -83,7 +83,7 @@ impl Types for PYO3Types {
 
 pub struct Resolver<T: Types> {
     lines: Lines,
-    frames: Vec<ResolvedFrame>,
+    frames: Vec<FFIFrame>,
     // Allocate bounded decoding storage once, before sampling. Re-reading Python memory
     // on every resolution avoids caching identities of freed or reused objects.
     string_bytes: Vec<u8>,
@@ -110,7 +110,7 @@ impl<T: Types> Resolver<T> {
         memory: impl Memory,
         frame: &Frame,
         strings: &mut StringTable,
-    ) -> Result<ResolvedFrame, Error> {
+    ) -> Result<FFIFrame, Error> {
         check_type(memory, frame.code, T::code())?;
         let name = strings.add(strings::read::<T>(
             memory,
@@ -128,8 +128,9 @@ impl<T: Types> Resolver<T> {
             LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
             -1
         });
-        Ok(ResolvedFrame {
-            function: FunctionMirror { name, filename },
+        Ok(FFIFrame {
+            function_name: (&name).into(),
+            file_name: (&filename).into(),
             line,
         })
     }
@@ -141,7 +142,7 @@ impl<T: Types> Resolver<T> {
         frames: &[Frame],
         count: usize,
         strings: &mut StringTable,
-    ) -> Result<&[ResolvedFrame], Error> {
+    ) -> Result<&[FFIFrame], Error> {
         self.frames.clear();
         let result = (|| {
             if frames.len() > MAX_FRAMES {

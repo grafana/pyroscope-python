@@ -1,7 +1,7 @@
 use crate::{
     encode::{
         r#gen::google::Profile,
-        pprof::{PProfBuilder, PySpyProfile, ResolvedFrame, StringTable},
+        pprof::{FunctionMirror, PProfBuilder, PySpyProfile, StringTable, ffi::FFIFrame},
     },
     error::{PyroscopeError, Result},
     pyspy_backend::Reporter,
@@ -122,7 +122,11 @@ impl ProfileBuffer {
             }
             self.drop_name.clear();
             write!(&mut self.drop_name, "[dropped: {reason}]").unwrap();
-            let frame = ResolvedFrame::new(&mut self.strings, &self.drop_name, "", 0);
+            let frame = FFIFrame {
+                function_name: (&self.strings.add(&self.drop_name)).into(),
+                file_name: (&self.strings.add("")).into(),
+                line: 0,
+            };
             add_sample(&mut self.builder, &[frame], count);
         }
     }
@@ -155,9 +159,17 @@ impl ProfileBuffer {
     }
 }
 
-fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[ResolvedFrame], count: usize) {
+fn add_sample(builder: &mut PProfBuilder<PySpyProfile>, frames: &[FFIFrame], count: usize) {
     builder.add_sample(
-        frames.iter().cloned(),
+        frames.iter().map(|frame| {
+            (
+                FunctionMirror {
+                    name: (&frame.function_name).into(),
+                    filename: (&frame.file_name).into(),
+                },
+                i64::from(frame.line.max(0)),
+            )
+        }),
         [i64::try_from(count).unwrap_or(i64::MAX)],
     );
 }
@@ -284,7 +296,7 @@ pub(crate) mod tests {
 
     #[cfg(not(miri))]
     pub(crate) fn profile_for_resolved_stack(
-        frames: &[ResolvedFrame],
+        frames: &[FFIFrame],
         strings: StringTable,
         counts: &[usize],
     ) -> Profile {
@@ -336,8 +348,16 @@ pub(crate) mod tests {
     fn drop_reasons_are_single_frame_pprof_samples_with_exact_weights() {
         let mut buffer = ProfileBuffer::new();
         let frames = [
-            ResolvedFrame::new(&mut buffer.strings, "work", "workload.py", 20),
-            ResolvedFrame::new(&mut buffer.strings, "main", "workload.py", 10),
+            FFIFrame {
+                function_name: (&buffer.strings.add("work")).into(),
+                file_name: (&buffer.strings.add("workload.py")).into(),
+                line: 20,
+            },
+            FFIFrame {
+                function_name: (&buffer.strings.add("main")).into(),
+                file_name: (&buffer.strings.add("workload.py")).into(),
+                line: 10,
+            },
         ];
         add_sample(&mut buffer.builder, &frames, 40);
         add_sample(&mut buffer.builder, &frames, 60);
@@ -448,10 +468,22 @@ pub(crate) mod tests {
                 UNIX_EPOCH + Duration::from_secs(15),
             )
             .unwrap();
+            let filename = buffer.strings.add(&filename_text);
+            let name = buffer.strings.add("work");
+            let root = buffer.strings.add("main");
             let mut stack = [
-                ResolvedFrame::new(&mut buffer.strings, "work", &filename_text, -1),
-                ResolvedFrame::new(&mut buffer.strings, "main", &filename_text, 10),
+                FFIFrame {
+                    function_name: (&name).into(),
+                    file_name: (&filename).into(),
+                    line: -1,
+                },
+                FFIFrame {
+                    function_name: (&root).into(),
+                    file_name: (&filename).into(),
+                    line: 10,
+                },
             ];
+            stack[0].line = -1;
             add_sample(&mut buffer.builder, &stack, 2);
             add_sample(&mut buffer.builder, &stack, 3);
             stack[0].line = 25;
@@ -525,8 +557,8 @@ pub(crate) mod tests {
                 profile.string_table,
                 [
                     "",
-                    "work",
                     filename_text.as_str(),
+                    "work",
                     "main",
                     "cpu",
                     "nanoseconds"
