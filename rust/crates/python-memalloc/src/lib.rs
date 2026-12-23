@@ -15,13 +15,17 @@
 //!
 //! # Locking
 //!
-//! There is none: the GIL protects all state. That is sound because no code that runs while the
-//! state is borrowed detaches the thread or allocates through CPython, which would run the hooks
-//! again. It also makes the state consistent after `os.fork`, which the forking thread calls
-//! attached.
+//! There is none: the GIL of the profiled interpreter protects the state. That is sound because no
+//! code that runs while the state is borrowed detaches the thread or allocates through CPython,
+//! which would run the hooks again. It also makes the state consistent after `os.fork`, which the
+//! forking thread calls attached.
 //!
-//! Interpreters with their own GIL (PEP 684) are not supported. The hooks are process-wide, so
-//! two such interpreters would run them at the same time.
+//! # Subinterpreters
+//!
+//! Only the interpreter that started the profiler is profiled. The hooks are process-wide, but
+//! they leave the state alone in other interpreters, which can have their own GIL (PEP 684).
+//! If another interpreter frees a sampled allocation, it counts as in use until the profiled one
+//! samples or frees another block at its address.
 //!
 //! # Other allocator hooks
 //!
@@ -37,7 +41,12 @@ pub use profiler::Snapshot;
 
 use profiler::Profiler;
 use pyo3::Python;
+use pyo3::ffi::PyInterpreterState;
+use pyo3::ffi::compat::PyThreadState_GetUnchecked;
+use pyroscope_python_offsets::THREAD_INTERPRETER;
 use std::cell::RefCell;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
 /// The most frames a sample can record.
 pub const MAX_FRAMES: u16 = 600;
@@ -63,7 +72,8 @@ pub enum StartError {
     Interval,
 }
 
-/// Installs the hooks and starts sampling.
+/// Installs the hooks and starts sampling the calling interpreter. The profiler must be stopped
+/// before that interpreter ends.
 pub fn start(py: Python<'_>, mut config: Config) -> Result<(), StartError> {
     if !(1..=MAX_FRAMES).contains(&config.max_frames) {
         return Err(StartError::MaxFrames);
@@ -78,12 +88,14 @@ pub fn start(py: Python<'_>, mut config: Config) -> Result<(), StartError> {
     }
     *state = Some(Profiler::new(config));
     drop(state);
+    INTERPRETER.store(current_interpreter(), Relaxed);
     hooks::install(py, config.mem_domain);
     Ok(())
 }
 
 /// Uninstalls the hooks and drops all samples. Does nothing if the profiler is not running.
 pub fn stop(py: Python<'_>) {
+    INTERPRETER.store(null_mut(), Relaxed);
     let profiler = STATE.get(py).take();
     if let Some(profiler) = profiler {
         hooks::uninstall(py, profiler.config().mem_domain);
@@ -102,7 +114,9 @@ static STATE: Attached<RefCell<Option<Profiler>>> = Attached(RefCell::new(None))
 /// A value that only attached threads can access.
 struct Attached<T>(T);
 
-// SAFETY: `get` needs an attached thread, and only one thread is attached at a time.
+// SAFETY: `get` needs an attached thread, and only one thread is attached at a time. That holds
+// for each GIL, but interpreters with their own do not get here: pyo3 modules do not load in
+// them, and `with_profiler` excludes them.
 unsafe impl<T: Send> Sync for Attached<T> {}
 
 impl<T> Attached<T> {
@@ -111,12 +125,41 @@ impl<T> Attached<T> {
     }
 }
 
-/// Runs `f` on the profiler, unless it is not running or already in use by this thread.
+/// The interpreter that is profiled. Null if the profiler is not running.
+static INTERPRETER: AtomicPtr<PyInterpreterState> = AtomicPtr::new(null_mut());
+
+/// The interpreter of the calling thread, or null if the thread is not attached. Before CPython
+/// 3.12, an unattached thread can get the interpreter of the attached one.
 #[inline]
-fn with_profiler(py: Python<'_>, f: impl FnOnce(&mut Profiler)) {
+fn current_interpreter() -> *mut PyInterpreterState {
+    // SAFETY: any thread can call it.
+    let thread = unsafe { PyThreadState_GetUnchecked() };
+    if thread.is_null() {
+        return null_mut();
+    }
+    // `PyThreadState_GetInterpreter` returns the same, but the call is too slow for the hooks.
+    // SAFETY: the thread state is alive, and the offset is that of its interpreter pointer.
+    unsafe {
+        thread
+            .byte_add(THREAD_INTERPRETER)
+            .cast::<*mut PyInterpreterState>()
+            .read()
+    }
+}
+
+/// Runs `f` on the profiler, unless this thread does not run the profiled interpreter or is
+/// already using the profiler.
+#[inline]
+fn with_profiler(f: impl FnOnce(Python<'_>, &mut Profiler)) {
+    let interpreter = current_interpreter();
+    if interpreter.is_null() || interpreter != INTERPRETER.load(Relaxed) {
+        return;
+    }
+    // SAFETY: CPython calls the hooks only from attached threads.
+    let py = unsafe { Python::assume_attached() };
     if let Ok(mut state) = STATE.get(py).try_borrow_mut()
         && let Some(profiler) = &mut *state
     {
-        f(profiler);
+        f(py, profiler);
     }
 }

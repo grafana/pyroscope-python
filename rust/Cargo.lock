@@ -1617,6 +1617,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "pyo3",
  "pyroscope-pprof",
+ "pyroscope-python-offsets",
  "pyroscope-python-resolve",
  "pyroscope-python-unwind",
  "thiserror",

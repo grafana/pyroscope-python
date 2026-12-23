@@ -1,14 +1,19 @@
 //! Allocator hooks for CPython's object and memory domains.
 //!
-//! CPython calls the allocators of both domains only from an attached thread. The hooks rely on
-//! that instead of taking a lock.
+//! The hooks are process-wide. CPython calls them only from attached threads, but interpreters
+//! with their own GIL call them at the same time, also while they are installed or uninstalled.
+//! The allocator that they forward to is therefore replaced as a whole, never modified in place.
 
 use crate::with_profiler;
 use pyo3::Python;
 use pyo3::ffi::{PyMem_GetAllocator, PyMem_SetAllocator, PyMemAllocatorDomain, PyMemAllocatorEx};
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{fn_addr_eq, null_mut};
+use std::sync::atomic::{
+    AtomicPtr,
+    Ordering::{Acquire, Release},
+    fence,
+};
 
 /// Wraps the allocators of `PyObject_Malloc` and, with `mem_domain`, `PyMem_Malloc`.
 pub fn install(py: Python<'_>, mem_domain: bool) {
@@ -24,76 +29,97 @@ pub fn uninstall(py: Python<'_>, mem_domain: bool) {
     }
 }
 
+/// The domains by index, which is also the generic argument of their hooks.
+static DOMAINS: [Domain; 2] = [
+    Domain::new::<0>(PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ),
+    Domain::new::<1>(PyMemAllocatorDomain::PYMEM_DOMAIN_MEM),
+];
+
 fn domains(mem_domain: bool) -> &'static [Domain] {
-    static DOMAINS: [Domain; 2] = [
-        Domain::new(PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ),
-        Domain::new(PyMemAllocatorDomain::PYMEM_DOMAIN_MEM),
-    ];
     &DOMAINS[..if mem_domain { 2 } else { 1 }]
 }
 
-const NO_ALLOCATOR: PyMemAllocatorEx = PyMemAllocatorEx {
+static NO_ALLOCATOR: Allocator = Allocator(PyMemAllocatorEx {
     ctx: null_mut(),
     malloc: None,
     calloc: None,
     realloc: None,
     free: None,
-};
+});
 
-/// The hooks' context: a domain and the allocator that its hooks forward to.
+struct Allocator(PyMemAllocatorEx);
+
+// SAFETY: the struct is not modified, and the context is only passed on to the allocator.
+unsafe impl Sync for Allocator {}
+
 struct Domain {
     domain: PyMemAllocatorDomain,
-    original: UnsafeCell<PyMemAllocatorEx>,
+    /// Without a context.
+    hooks: Allocator,
+    /// The allocator that the hooks forward to. It is never freed, because another interpreter
+    /// can still be in a hook when it is replaced.
+    original: AtomicPtr<Allocator>,
 }
 
-// SAFETY: `original` is only accessed by attached threads.
-unsafe impl Sync for Domain {}
-
 impl Domain {
-    const fn new(domain: PyMemAllocatorDomain) -> Self {
+    const fn new<const INDEX: usize>(domain: PyMemAllocatorDomain) -> Self {
         Self {
             domain,
-            original: UnsafeCell::new(NO_ALLOCATOR),
+            hooks: Allocator(PyMemAllocatorEx {
+                ctx: null_mut(),
+                malloc: Some(malloc::<INDEX>),
+                calloc: Some(calloc::<INDEX>),
+                realloc: Some(realloc::<INDEX>),
+                free: Some(free::<INDEX>),
+            }),
+            original: AtomicPtr::new((&raw const NO_ALLOCATOR).cast_mut()),
         }
     }
 
-    fn install(&'static self, _attached: Python<'_>) {
-        let mut hooks = PyMemAllocatorEx {
-            ctx: (&raw const *self).cast_mut().cast(),
-            malloc: Some(malloc),
-            calloc: Some(calloc),
-            realloc: Some(realloc),
-            free: Some(free),
-        };
-        let mut current = NO_ALLOCATOR;
-        // SAFETY: the thread is attached, and no hook runs until `PyMem_SetAllocator`.
-        unsafe {
-            PyMem_GetAllocator(self.domain, &mut current);
-            // Another tool, such as tracemalloc, may have wrapped the hooks while they were
-            // installed and put them back after `uninstall`. They must not forward to themselves.
-            if current.ctx != hooks.ctx {
-                *self.original.get() = current;
-            }
-            PyMem_SetAllocator(self.domain, &mut hooks);
+    fn install(&self, _attached: Python<'_>) {
+        let mut current = NO_ALLOCATOR.0;
+        // SAFETY: the thread is attached.
+        unsafe { PyMem_GetAllocator(self.domain, &mut current) };
+        // Another tool, such as tracemalloc, may have wrapped the hooks while they were
+        // installed and put them back after `uninstall`. They must not forward to themselves.
+        if !self.is_hooked(&current) {
+            let original = Box::leak(Box::new(Allocator(current)));
+            self.original.store(original, Release);
+            // Other interpreters must see it before they see the hooks, which CPython stores
+            // without any ordering.
+            fence(Release);
         }
+        // CPython replaces the context and the functions one after the other. An interpreter
+        // with its own GIL can call the old function with the new context or the other way
+        // round, so the context stays the same.
+        let mut hooks = PyMemAllocatorEx {
+            ctx: current.ctx,
+            ..self.hooks.0
+        };
+        // SAFETY: the thread is attached, and the hooks forward to the current allocator.
+        unsafe { PyMem_SetAllocator(self.domain, &mut hooks) };
+    }
+
+    fn is_hooked(&self, current: &PyMemAllocatorEx) -> bool {
+        matches!((current.malloc, self.hooks.0.malloc), (Some(a), Some(b)) if fn_addr_eq(a, b))
     }
 
     fn uninstall(&self, _attached: Python<'_>) {
         // `original` stays set: another tool may still hold the hooks and put them back.
+        let mut original = *self.original();
         // SAFETY: the thread is attached.
-        unsafe { PyMem_SetAllocator(self.domain, self.original.get()) }
+        unsafe { PyMem_SetAllocator(self.domain, &mut original) }
+    }
+
+    #[inline]
+    fn original(&self) -> &'static PyMemAllocatorEx {
+        // SAFETY: the pointer is always to an allocator that is never freed.
+        unsafe { &(*self.original.load(Acquire)).0 }
     }
 }
 
-/// # Safety
-/// `ctx` must be the context of the hooks, and the calling thread attached.
-unsafe fn original(ctx: *mut c_void) -> PyMemAllocatorEx {
-    unsafe { *(*ctx.cast::<Domain>()).original.get() }
-}
-
-extern "C" fn malloc(ctx: *mut c_void, size: usize) -> *mut c_void {
-    // SAFETY: CPython passes the context of these hooks and calls them attached.
-    let original = unsafe { original(ctx) };
+extern "C" fn malloc<const DOMAIN: usize>(_: *mut c_void, size: usize) -> *mut c_void {
+    let original = DOMAINS[DOMAIN].original();
     let Some(malloc) = original.malloc else {
         return null_mut();
     };
@@ -102,9 +128,12 @@ extern "C" fn malloc(ctx: *mut c_void, size: usize) -> *mut c_void {
     new
 }
 
-extern "C" fn calloc(ctx: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    // SAFETY: CPython passes the context of these hooks and calls them attached.
-    let original = unsafe { original(ctx) };
+extern "C" fn calloc<const DOMAIN: usize>(
+    _: *mut c_void,
+    count: usize,
+    size: usize,
+) -> *mut c_void {
+    let original = DOMAINS[DOMAIN].original();
     let Some(calloc) = original.calloc else {
         return null_mut();
     };
@@ -114,9 +143,12 @@ extern "C" fn calloc(ctx: *mut c_void, count: usize, size: usize) -> *mut c_void
     new
 }
 
-extern "C" fn realloc(ctx: *mut c_void, old: *mut c_void, size: usize) -> *mut c_void {
-    // SAFETY: CPython passes the context of these hooks and calls them attached.
-    let original = unsafe { original(ctx) };
+extern "C" fn realloc<const DOMAIN: usize>(
+    _: *mut c_void,
+    old: *mut c_void,
+    size: usize,
+) -> *mut c_void {
+    let original = DOMAINS[DOMAIN].original();
     let Some(realloc) = original.realloc else {
         return null_mut();
     };
@@ -129,31 +161,25 @@ extern "C" fn realloc(ctx: *mut c_void, old: *mut c_void, size: usize) -> *mut c
     new
 }
 
-extern "C" fn free(ctx: *mut c_void, old: *mut c_void) {
-    // SAFETY: CPython passes the context of these hooks and calls them attached.
-    let original = unsafe { original(ctx) };
-    let Some(free) = original.free else {
-        return;
-    };
-    // The address can be reused as soon as it is free.
+extern "C" fn free<const DOMAIN: usize>(_: *mut c_void, old: *mut c_void) {
+    // Before the block is freed, because the address can be reused right after.
     freed(old);
-    free(original.ctx, old);
+    let original = DOMAINS[DOMAIN].original();
+    if let Some(free) = original.free {
+        free(original.ctx, old);
+    }
 }
 
 #[inline]
 fn allocated(new: *mut c_void, size: usize) {
     if !new.is_null() {
-        // SAFETY: CPython calls the hooks attached.
-        let py = unsafe { Python::assume_attached() };
-        with_profiler(py, |profiler| profiler.allocated(py, new.addr(), size));
+        with_profiler(|py, profiler| profiler.allocated(py, new.addr(), size));
     }
 }
 
 #[inline]
 fn freed(old: *mut c_void) {
     if !old.is_null() {
-        // SAFETY: CPython calls the hooks attached.
-        let py = unsafe { Python::assume_attached() };
-        with_profiler(py, |profiler| profiler.freed(old.addr()));
+        with_profiler(|_, profiler| profiler.freed(old.addr()));
     }
 }

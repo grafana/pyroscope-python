@@ -86,6 +86,12 @@ mod allocator {
         });
     }
 
+    /// Lets other threads run for a while.
+    #[pyfunction]
+    fn detach(py: Python<'_>) {
+        py.detach(|| std::thread::sleep(Duration::from_millis(20)));
+    }
+
     /// Allocates `count` blocks and never frees them.
     #[pyfunction]
     fn leak(count: usize, size: usize) {
@@ -184,6 +190,11 @@ fn expected<const N: usize>(stacks: [(&str, [i64; 4]); N]) -> Stacks {
     BTreeMap::from(entries)
 }
 
+/// Identifies the allocator of a domain. The hooks keep its context, but not its functions.
+fn malloc_of(allocator: PyMemAllocatorEx) -> usize {
+    allocator.malloc.unwrap() as usize
+}
+
 fn allocator_of(domain: PyMemAllocatorDomain) -> PyMemAllocatorEx {
     let mut allocator = MaybeUninit::uninit();
     // SAFETY: `PyMem_GetAllocator` writes the whole struct.
@@ -200,7 +211,7 @@ fn profile(config: Config, source: &CStr) -> Stacks {
         PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ,
         PyMemAllocatorDomain::PYMEM_DOMAIN_MEM,
     ];
-    let allocators = || domains.map(|domain| allocator_of(domain).ctx);
+    let allocators = || domains.map(|domain| malloc_of(allocator_of(domain)));
     Python::attach(|py| {
         let main = load(py, source);
         let original = allocators();
@@ -566,9 +577,9 @@ fn survives_another_tool_that_puts_the_hooks_back() {
         let original = object_allocator();
         start(py, EXACT).unwrap();
         let mut hooks = object_allocator();
-        assert_ne!(hooks.ctx, original.ctx);
+        assert_ne!(malloc_of(hooks), malloc_of(original));
         stop(py);
-        assert_eq!(object_allocator().ctx, original.ctx);
+        assert_eq!(malloc_of(object_allocator()), malloc_of(original));
 
         // SAFETY: the hooks stay valid after `stop`.
         unsafe { PyMem_SetAllocator(PyMemAllocatorDomain::PYMEM_DOMAIN_OBJ, &mut hooks) };
@@ -577,7 +588,79 @@ fn survives_another_tool_that_puts_the_hooks_back() {
         main.call0().unwrap();
         let stacks = take(py, EXACT);
         stop(py);
-        assert_eq!(object_allocator().ctx, original.ctx);
+        assert_eq!(malloc_of(object_allocator()), malloc_of(original));
         assert_eq!(stacks, expected([("main:1", [1, 1000, 1, 1000])]));
     });
+}
+
+/// Profiles `function` of the main interpreter `rounds` times, while three threads allocate, each
+/// in an interpreter of its own. Interpreters can have their own GIL since CPython 3.12.
+fn profile_next_to_other_interpreters(own_gil: bool, function: &str, rounds: usize) {
+    let source = cr#"
+import os, sys, threading
+def main(): a.malloc(0, 1000); a.free(0)
+def detach(): a.malloc(0, 1000); a.detach(); a.free(0)
+
+def begin(own_gil):
+    global threads, stop
+    if sys.version_info >= (3, 13):
+        from _interpreters import create, exec as run
+        interpreters = [create("isolated" if own_gil else "legacy") for _ in range(3)]
+    else:
+        from _xxsubinterpreters import create, run_string as run
+        interpreters = [create(isolated=own_gil) for _ in range(3)]
+    started, start = os.pipe()
+    stopped, stop = os.pipe()
+    os.set_blocking(stopped, False)
+    code = f"""if True:
+        import os
+        os.write({start}, b".")
+        while True:
+            try:
+                assert os.read({stopped}, 1) == b""
+                break
+            except BlockingIOError:
+                [bytes(1000) for _ in range(100)]
+        """
+    threads = [threading.Thread(target=run, args=(each, code)) for each in interpreters]
+    for thread in threads:
+        thread.start()
+    for _ in threads:
+        assert os.read(started, 1) == b"."
+
+def end():
+    os.close(stop)
+    for thread in threads:
+        thread.join()
+"#;
+    let _guard = serialize();
+    Python::attach(|py| {
+        let main = load(py, source);
+        let functions = main.getattr("__globals__").unwrap();
+        let get = |name: &str| functions.get_item(name).unwrap();
+        get("begin").call1((own_gil,)).unwrap();
+        let profiled = get(function);
+        let line = if function == "main" { 3 } else { 4 };
+        let expected = expected([(&*format!("{function}:{line}"), [1, 1000, 0, 0])]);
+        for _ in 0..rounds {
+            start(py, EXACT).unwrap();
+            profiled.call0().unwrap();
+            let stacks = take(py, EXACT);
+            stop(py);
+            assert_eq!(stacks, expected);
+        }
+        get("end").call0().unwrap();
+    });
+}
+
+#[test]
+fn ignores_other_interpreters() {
+    for own_gil in [false, true] {
+        profile_next_to_other_interpreters(own_gil, "detach", 5);
+    }
+}
+
+#[test]
+fn starts_and_stops_while_other_interpreters_allocate() {
+    profile_next_to_other_interpreters(true, "main", 10_000);
 }

@@ -5,6 +5,7 @@ pub const OB_TYPE: usize = 8;
 pub const THREAD_FRAME: usize = 56;
 pub const CFRAME_FRAME: usize = 8;
 pub const THREAD_ID: usize = 152;
+pub const THREAD_INTERPRETER: usize = 16;
 pub const EXECUTABLE: usize = 32;
 pub const PREVIOUS: usize = 48;
 pub const INSTR: usize = 56;
