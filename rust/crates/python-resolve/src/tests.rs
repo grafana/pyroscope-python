@@ -1,13 +1,10 @@
 use super::*;
 
 #[cfg(not(miri))]
-fn frame_ids(frames: &[ResolvedFrame]) -> Vec<(u32, u32, i32)> {
+fn frame_ids(frames: &[FFIFrame]) -> Vec<(u32, u32, i32)> {
     frames
         .iter()
-        .map(|frame| {
-            let function = &frame.function;
-            (function.name.index, function.filename.index, frame.line)
-        })
+        .map(|frame| (frame.function_name.index, frame.file_name.index, frame.line))
         .collect()
 }
 

@@ -6,8 +6,9 @@ use hashbrown::HashMap;
 use hashbrown::hash_map::{Entry, EntryRef};
 use pyo3::Python;
 use pyo3::ffi::compat::PyThreadState_GetUnchecked;
+use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};
 use pyroscope_pprof::proto::Profile;
-use pyroscope_pprof::{MemoryProfile, PProfBuilder, ResolvedFrame, StringTable, TimeRange};
+use pyroscope_pprof::{MemoryProfile, PProfBuilder, StringTable, TimeRange};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 use pyroscope_python_unwind::memory::Direct;
 use pyroscope_python_unwind::{Error, Frame, walk};
@@ -20,7 +21,7 @@ const UNKNOWN: &str = "<unknown>";
 
 /// Innermost frame first, with indices into [`Profiler::strings`]. Live allocations with the
 /// same stack share it.
-type Stack = Arc<[ResolvedFrame]>;
+type Stack = Arc<[FFIFrame]>;
 
 /// Estimated from the samples. The number of objects that a sample stands for need not be whole.
 #[derive(Clone, Copy, Default)]
@@ -60,7 +61,7 @@ pub struct Profiler {
     /// Storage for the unwinder, as long as the frame limit.
     frames: Vec<Frame>,
     /// The stack of the sample that is being recorded.
-    stack: Vec<ResolvedFrame>,
+    stack: Vec<FFIFrame>,
 }
 
 impl Profiler {
@@ -123,12 +124,13 @@ impl Profiler {
         let (name, filename) = match walk(memory, thread as usize, &mut self.frames) {
             Ok(walked) => {
                 for frame in walked.frames {
-                    let frame = self
+                    let mut frame = self
                         .resolver
-                        .resolve_frame(memory, frame, &mut self.strings);
-                    self.stack.push(frame.unwrap_or_else(|_| {
-                        ResolvedFrame::new(&mut self.strings, UNKNOWN, UNKNOWN, 0)
-                    }));
+                        .resolve_frame(memory, frame, &mut self.strings)
+                        .unwrap_or_else(|_| marker(&mut self.strings, UNKNOWN, UNKNOWN));
+                    // An unknown line is -1.
+                    frame.line = frame.line.max(0);
+                    self.stack.push(frame);
                 }
                 if !walked.truncated {
                     return;
@@ -138,8 +140,7 @@ impl Profiler {
             Err(Error::EmptyStack) => ("<no Python frames>", UNKNOWN),
             Err(_) => (UNKNOWN, UNKNOWN),
         };
-        let marker = ResolvedFrame::new(&mut self.strings, name, filename, 0);
-        self.stack.push(marker);
+        self.stack.push(marker(&mut self.strings, name, filename));
     }
 
     /// Accounts for a sample whose stack is in `self.stack`.
@@ -186,6 +187,15 @@ impl Profiler {
     }
 }
 
+/// A frame that stands for what is missing.
+fn marker(strings: &mut StringTable, name: &str, filename: &str) -> FFIFrame {
+    FFIFrame {
+        function_name: (&strings.add(name)).into(),
+        file_name: (&strings.add(filename)).into(),
+        line: 0,
+    }
+}
+
 /// One profile's data. Building the profile needs no access to Python.
 pub struct Snapshot {
     interval: u64,
@@ -203,14 +213,14 @@ impl Snapshot {
         builder.set_time_range(time_range);
         builder.set_profile_type(&mut self.strings, self.interval);
         for (stack, StackUsage { allocated, in_use }) in self.stacks {
-            builder.add_sample(
-                stack.iter().cloned(),
-                [
-                    allocated.objects.round() as i64,
-                    allocated.bytes,
-                    in_use.objects.round() as i64,
-                    in_use.bytes,
-                ],
+            builder.add_ffi_sample(
+                &stack,
+                &FFISampleValues {
+                    alloc_count: allocated.objects.round() as usize,
+                    alloc_space: allocated.bytes as usize,
+                    heap_count: in_use.objects.round() as usize,
+                    heap_space: in_use.bytes as usize,
+                },
             );
         }
         Some(builder.into_profile(self.strings))
