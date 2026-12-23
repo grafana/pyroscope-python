@@ -69,9 +69,9 @@ pub(super) fn recovery() {
 fn empty_slice_reads_do_not_access_the_source() {
     recovery();
     for address in [0, usize::MAX] {
-        read_into::<Recovering>(address, &mut []).unwrap();
+        read_into(Recovering, address, &mut []).unwrap();
         assert!(
-            copy_bytes::<Recovering>(address, 0, &mut [])
+            copy_bytes(Recovering, address, 0, &mut [])
                 .unwrap()
                 .is_empty()
         );
@@ -82,36 +82,36 @@ fn empty_slice_reads_do_not_access_the_source() {
 #[test]
 fn reads_and_recovers_after_faults() {
     recovery();
-    assert!(read_u64::<Recovering>(0).is_err());
-    assert!(copy_bytes::<Recovering>(0, 4, &mut [0; 4]).is_err());
+    assert!(read_u64(Recovering, 0).is_err());
+    assert!(copy_bytes(Recovering, 0, 4, &mut [0; 4]).is_err());
     assert!(matches!(
-        copy_bytes::<Recovering>(usize::MAX - 1, 4, &mut [0; 4]),
+        copy_bytes(Recovering, usize::MAX - 1, 4, &mut [0; 4]),
         Err(Error::ReadMemory)
     ));
     assert!(matches!(
-        word::<Recovering>(usize::MAX, 1),
+        word(Recovering, usize::MAX, 1),
         Err(Error::ReadMemory)
     ));
     assert!(matches!(
-        integer::<Recovering>(usize::MAX, 1),
+        integer(Recovering, usize::MAX, 1),
         Err(Error::ReadMemory)
     ));
     assert!(
-        copy_bytes::<Recovering>(0, 0, &mut [0; 4])
+        copy_bytes(Recovering, 0, 0, &mut [0; 4])
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        copy_bytes::<Recovering>(0, usize::MAX, &mut [0; 4]),
+        copy_bytes(Recovering, 0, usize::MAX, &mut [0; 4]),
         Err(Error::Length)
     ));
     let value = 0x8123_4567_89ab_cdefu64;
     let address = &raw const value as usize;
-    assert_eq!(read_u64::<Recovering>(address).unwrap(), value);
-    assert_eq!(word::<Recovering>(address, 0).unwrap(), value as usize);
+    assert_eq!(read_u64(Recovering, address).unwrap(), value);
+    assert_eq!(word(Recovering, address, 0).unwrap(), value as usize);
     for value in [i32::MIN, -1, 0, i32::MAX] {
         assert_eq!(
-            integer::<Recovering>(&raw const value as usize, 0).unwrap(),
+            integer(Recovering, &raw const value as usize, 0).unwrap(),
             value
         );
     }

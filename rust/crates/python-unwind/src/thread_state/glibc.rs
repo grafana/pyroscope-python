@@ -92,13 +92,13 @@ pub fn thread_pointer() -> usize {
 /// Async-signal-safe.
 #[inline(always)]
 pub fn dtv_block(module: usize) -> Result<usize, Error> {
-    let dtv = read_usize::<Recovering>(thread_pointer(), TCB_DTV)?;
-    let capacity = read_usize::<Recovering>(dtv, DTV_ENTRY.wrapping_neg())?;
+    let dtv = read_usize(Recovering, thread_pointer(), TCB_DTV)?;
+    let capacity = read_usize(Recovering, dtv, DTV_ENTRY.wrapping_neg())?;
     if module > capacity {
         return Err(Error::NoThreadState);
     }
     // Never-used entries are zero, unallocated ones are TLS_DTV_UNALLOCATED.
-    match read_usize::<Recovering>(dtv, module.wrapping_mul(DTV_ENTRY))? {
+    match read_usize(Recovering, dtv, module.wrapping_mul(DTV_ENTRY))? {
         0 | usize::MAX => Err(Error::NoThreadState),
         block => Ok(block),
     }
@@ -116,12 +116,8 @@ impl Location {
     #[inline(always)]
     pub fn read(self) -> Result<usize, Error> {
         match self {
-            Location::Fixed { offset } => {
-                read_usize::<Recovering>(thread_pointer(), offset as usize)
-            }
-            Location::Dtv { module, offset } => {
-                read_usize::<Recovering>(dtv_block(module)?, offset)
-            }
+            Location::Fixed { offset } => read_usize(Recovering, thread_pointer(), offset as usize),
+            Location::Dtv { module, offset } => read_usize(Recovering, dtv_block(module)?, offset),
         }
     }
 }
@@ -198,7 +194,7 @@ pub fn current() -> usize {
 
 #[inline(always)]
 fn bound_to_this_thread(tstate: usize) -> bool {
-    let thread_id = read_usize::<Recovering>(tstate, crate::layout::THREAD_ID);
+    let thread_id = read_usize(Recovering, tstate, crate::layout::THREAD_ID);
     // SAFETY: pthread_self only reads the thread pointer.
     thread_id == Ok(unsafe { libc::pthread_self() } as usize)
 }
