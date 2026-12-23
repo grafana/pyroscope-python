@@ -19,7 +19,7 @@ use std::{
 };
 
 use pyroscope_pprof::{FunctionMirror, ResolvedFrame, StringTable};
-use pyroscope_python_unwind::memory::{Memory, Recovering};
+use pyroscope_python_unwind::memory::{Memory, ReadMemError, Recovering};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
 
 mod lines;
@@ -44,6 +44,12 @@ pub enum Error {
     LineTable,
     #[error("failed to read memory")]
     ReadMemory,
+}
+
+impl From<ReadMemError> for Error {
+    fn from(_: ReadMemError) -> Self {
+        Self::ReadMemory
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,26 +173,13 @@ fn check_type(memory: impl Memory, address: usize, expected: usize) -> Result<()
 
 #[inline(always)]
 fn word(memory: impl Memory, address: usize, offset: usize) -> Result<usize, Error> {
-    read_u64(memory, address.wrapping_add(offset)).map(|value| value as usize)
+    Ok(memory.u64(address.wrapping_add(offset))? as usize)
 }
 
 #[inline(always)]
 fn integer(memory: impl Memory, address: usize, offset: usize) -> Result<i32, Error> {
     // Read exactly the field width.
-    memory
-        .u32(address.wrapping_add(offset))
-        .map(|value| value as i32)
-        .map_err(|_| Error::ReadMemory)
-}
-
-#[inline(always)]
-fn read_u8(memory: impl Memory, addr: usize) -> Result<u8, Error> {
-    memory.u8(addr).map_err(|_| Error::ReadMemory)
-}
-
-#[inline(always)]
-fn read_u64(memory: impl Memory, addr: usize) -> Result<u64, Error> {
-    memory.u64(addr).map_err(|_| Error::ReadMemory)
+    Ok(memory.u32(address.wrapping_add(offset))? as i32)
 }
 
 #[inline(always)]
@@ -197,13 +190,8 @@ fn copy_bytes(
     buffer: &mut [u8],
 ) -> Result<&[u8], Error> {
     let bytes = buffer.get_mut(..len).ok_or(Error::Length)?;
-    read_into(memory, address, bytes)?;
+    memory.slice(bytes, address)?;
     Ok(bytes)
-}
-
-#[inline(always)]
-fn read_into(memory: impl Memory, addr: usize, out: &mut [u8]) -> Result<(), Error> {
-    memory.slice(out, addr).map_err(|_| Error::ReadMemory)
 }
 
 #[cfg(test)]

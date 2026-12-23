@@ -1,6 +1,6 @@
 //! Reads CPython Unicode objects and decodes their canonical character storage.
 
-use super::{Error, Memory, Types, check_type, copy_bytes, layout, read_u8, word};
+use super::{Error, Memory, Types, check_type, copy_bytes, layout, word};
 
 // CPython counts code points; UCS4 storage and UTF-8 need at most four bytes each.
 pub(super) const MAX_STRING_CHARS: usize = 4096;
@@ -21,10 +21,7 @@ pub(super) fn read<'a, T: Types>(
         return Err(Error::Length);
     }
     // CPython initializes only the first byte of the state. All flags are in it.
-    let state = u64::from(read_u8(
-        memory,
-        address.wrapping_add(layout::UNICODE_STATE),
-    )?);
+    let state = u64::from(memory.u8(address.wrapping_add(layout::UNICODE_STATE))?);
     let kind = ((state & layout::STATE_KIND_MASK) >> layout::STATE_KIND_SHIFT) as usize;
     let ascii = state & layout::STATE_ASCII != 0;
     if !matches!(kind, 1 | 2 | 4) || (ascii && kind != 1) {

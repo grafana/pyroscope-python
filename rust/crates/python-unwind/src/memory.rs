@@ -1,10 +1,10 @@
 //! The ways to read CPython's memory.
 
-use kindasafe::ReadMemError;
+pub use kindasafe::ReadMemError;
 
 /// Reads CPython's memory without forming a reference to it. Addresses may be unaligned.
 ///
-/// The reads are safe functions: whoever creates the value answers for the addresses.
+/// The reads are safe functions. What they rely on is documented at each implementation.
 pub trait Memory: Copy {
     fn u8(self, address: usize) -> Result<u8, ReadMemError>;
 

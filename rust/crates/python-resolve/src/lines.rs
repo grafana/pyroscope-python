@@ -3,7 +3,7 @@
 //! Offsets are bytes, ranges are half-open, and -1 means no source line. The decoder
 //! consumes untrusted bytes, checking truncation and arithmetic.
 
-use super::{Error, Frame, Lines, Memory, Types, check_type, integer, layout, read_u8, word};
+use super::{Error, Frame, Lines, Memory, Types, check_type, integer, layout, word};
 
 // Bound decoder work for reused addresses or torn reads.
 const MAX_LINE_TABLE_BYTES: usize = 1 << 20;
@@ -36,7 +36,7 @@ impl<M: Memory> Table<M> {
             return Err(Error::LineTable);
         }
         // Read only a byte within the declared table.
-        let byte = read_u8(self.memory, self.address)?;
+        let byte = self.memory.u8(self.address)?;
         self.address = self.address.wrapping_add(1);
         self.remaining -= 1;
         Ok(byte)
