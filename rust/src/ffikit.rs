@@ -1,9 +1,9 @@
 use crate::backend::Tag;
 use crate::error::{PyroscopeError, Result};
 use crate::pyroscope::PyroscopeAgentBuilder;
-use crate::{PyroscopeAgent, ThreadId};
-use crate::{forksafety, memory};
+use crate::{PyroscopeAgent, ThreadId, forksafety};
 use pyo3::Python;
+use pyroscope_python_memalloc as memalloc;
 
 static STATE: forksafety::LeakableMutex<State> = forksafety::LeakableMutex::new();
 
@@ -27,12 +27,12 @@ pub fn run(py: Python<'_>, agent: PyroscopeAgentBuilder) -> Result<()> {
         *guard = State::Busy;
     }
 
-    let mem_config = agent.config.mem_config.clone();
-
     let started = (|| -> Result<PyroscopeAgent> {
-        memory::start(py, &mem_config).map_err(|err| {
-            PyroscopeError::new(&format!("failed to start memory profiler: {err}"))
-        })?;
+        if let Some(config) = agent.config.mem_config {
+            memalloc::start(py, config).map_err(|err| {
+                PyroscopeError::new(&format!("failed to start memory profiler: {err}"))
+            })?;
+        }
         let http_client = crate::http::Client::new();
         agent.build(py, http_client)?.start()
     })();
@@ -43,7 +43,7 @@ pub fn run(py: Python<'_>, agent: PyroscopeAgentBuilder) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            memory::stop(py);
+            memalloc::stop(py);
             *STATE.mutex().lock()? = State::Idle;
             Err(err)
         }
@@ -99,7 +99,7 @@ pub fn stop(py: Python<'_>) -> Result<()> {
     //   _native::__pyfunction_drop_agent
     // so run it on a fresh thread via no_dispatch_semaphore.
     let res = py.detach(|| forksafety::no_dispatch_semaphore(|| agent.stop()));
-    memory::stop(py);
+    memalloc::stop(py);
     *STATE.mutex().lock()? = State::Idle;
     res
 }

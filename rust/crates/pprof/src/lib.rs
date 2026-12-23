@@ -58,6 +58,16 @@ pub struct ResolvedFrame {
     pub line: i32,
 }
 
+impl ResolvedFrame {
+    pub fn new(strings: &mut StringTable, name: &str, filename: &str, line: i32) -> Self {
+        let function = FunctionMirror {
+            name: strings.add(name),
+            filename: strings.add(filename),
+        };
+        Self { function, line }
+    }
+}
+
 impl ProfileKind for MemoryProfile {
     type Values = [i64; 4];
     type PeriodConfig = u64;

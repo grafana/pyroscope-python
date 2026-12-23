@@ -7,16 +7,16 @@ use hashbrown::hash_map::{Entry, EntryRef};
 use pyo3::Python;
 use pyo3::ffi::compat::PyThreadState_GetUnchecked;
 use pyroscope_pprof::proto::Profile;
-use pyroscope_pprof::{
-    FunctionMirror, MemoryProfile, PProfBuilder, ResolvedFrame, StringTable, TimeRange,
-};
+use pyroscope_pprof::{MemoryProfile, PProfBuilder, ResolvedFrame, StringTable, TimeRange};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
 use pyroscope_python_unwind::memory::Direct;
 use pyroscope_python_unwind::{Error, Frame, walk};
 use std::sync::Arc;
 
-/// Bounds the memory used by the profiler. No allocation is sampled beyond it.
+/// The most samples to keep. While there are that many, no allocation is sampled.
 const MAX_LIVE: usize = u16::MAX as usize;
+
+const UNKNOWN: &str = "<unknown>";
 
 /// Innermost frame first, with indices into [`Profiler::strings`]. Live allocations with the
 /// same stack share it.
@@ -126,9 +126,9 @@ impl Profiler {
                 for frame in walked.frames {
                     // SAFETY: as above.
                     let frame = unsafe { self.resolver.resolve_frame(frame, &mut self.strings) };
-                    let frame =
-                        frame.unwrap_or_else(|_| marker(&mut self.strings, UNKNOWN, UNKNOWN));
-                    self.stack.push(frame);
+                    self.stack.push(frame.unwrap_or_else(|_| {
+                        ResolvedFrame::new(&mut self.strings, UNKNOWN, UNKNOWN, 0)
+                    }));
                 }
                 if !walked.truncated {
                     return;
@@ -139,7 +139,8 @@ impl Profiler {
             Err(Error::EmptyStack) => ("<no Python frames>", UNKNOWN),
             Err(_) => (UNKNOWN, UNKNOWN),
         };
-        self.stack.push(marker(&mut self.strings, name, filename));
+        let marker = ResolvedFrame::new(&mut self.strings, name, filename, 0);
+        self.stack.push(marker);
     }
 
     /// Accounts for a sample whose stack is in `self.stack`.
@@ -187,18 +188,6 @@ impl Profiler {
             stacks,
             strings: self.strings.clone(),
         }
-    }
-}
-
-const UNKNOWN: &str = "<unknown>";
-
-fn marker(strings: &mut StringTable, name: &str, filename: &str) -> ResolvedFrame {
-    ResolvedFrame {
-        function: FunctionMirror {
-            name: strings.add(name),
-            filename: strings.add(filename),
-        },
-        line: 0,
     }
 }
 

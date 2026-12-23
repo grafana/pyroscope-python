@@ -17,6 +17,7 @@ use crate::pyspy_backend::{Pyspy, Reporter};
 use crate::signal_backend::Signal;
 use crate::utils::TimeRange;
 use pyo3::Python;
+use pyroscope_python_memalloc as memalloc;
 const LOG_TAG: &str = "Pyroscope::Agent";
 const DEFAULT_UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Clone)]
@@ -42,7 +43,8 @@ pub struct PyroscopeConfig {
     pub http_headers: HashMap<String, String>,
     /// How often the agent snapshots and uploads profile data.
     pub upload_interval: Duration,
-    pub mem_config: crate::memory::Config,
+    /// `None` if memory profiling is disabled.
+    pub mem_config: Option<memalloc::Config>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +60,7 @@ impl PyroscopeConfig {
         sample_rate: u32,
         spy_name: impl AsRef<str>,
         spy_version: impl AsRef<str>,
-        mem_config: crate::memory::Config,
+        mem_config: Option<memalloc::Config>,
     ) -> Self {
         Self {
             url: url.as_ref().to_owned(),
@@ -307,7 +309,7 @@ impl PyroscopeAgent {
 
         let mut batch = Vec::with_capacity(2);
 
-        if config.mem_config.enabled {
+        if config.mem_config.is_some() {
             let pprof = memory::dump_pprof(&time_range);
             if let Some(pprof) = pprof {
                 batch.push(ReportBatch {
@@ -409,12 +411,7 @@ mod tests {
                     100,
                     "pyspy",
                     "1.4.0",
-                    memory::Config {
-                        enabled: false,
-                        enable_mem_domain: false,
-                        max_nframe: 0,
-                        heap_sample_size: 0,
-                    },
+                    None,
                 );
                 config.tags.insert("env".into(), "prod".into());
                 if let Some(value) = user_pid {

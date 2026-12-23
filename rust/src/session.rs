@@ -239,22 +239,12 @@ fn push_label_if_absent(labels: &mut Vec<LabelPair>, name: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory;
     use std::collections::HashMap;
 
     fn tags<const N: usize>(tags: [(&str, &str); N]) -> HashMap<String, String> {
         tags.into_iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
-    }
-
-    fn disabled_memory_config() -> memory::Config {
-        memory::Config {
-            enabled: false,
-            enable_mem_domain: false,
-            max_nframe: 0,
-            heap_sample_size: 0,
-        }
     }
 
     #[test]
@@ -265,7 +255,7 @@ mod tests {
             100,
             "pyspy",
             "1.0.12",
-            disabled_memory_config(),
+            None,
         )
         .tags(tags([("env", "prod"), ("pid", "123")]))
         .runtime("cpython".to_string(), "3.12.4".to_string());
@@ -318,7 +308,7 @@ mod tests {
             100,
             "pyspy",
             "1.0.12",
-            disabled_memory_config(),
+            None,
         )
         .tags(tags([
             (LABEL_SCOPE_NAME, "user-supplied-scope"),
@@ -377,7 +367,7 @@ mod tests {
             100,
             "pyspy",
             "1.0.12",
-            disabled_memory_config(),
+            None,
         )
         .tags(tags([
             (LABEL_SERVICE_NAME, "user-service"),
