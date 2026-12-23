@@ -1625,7 +1625,6 @@ version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.1",
  "pyo3",
- "pyo3-build-config",
  "pyroscope-pprof",
  "pyroscope-python-resolve",
  "pyroscope-python-unwind",

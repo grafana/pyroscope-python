@@ -22,8 +22,7 @@ const UNKNOWN: &str = "<unknown>";
 /// same stack share it.
 type Stack = Arc<[ResolvedFrame]>;
 
-/// Estimated from the samples: a sample stands for the allocations around it, which need not be
-/// a whole number.
+/// Estimated from the samples. The number of objects that a sample stands for need not be whole.
 #[derive(Clone, Copy, Default)]
 struct Usage {
     objects: f64,
@@ -136,7 +135,6 @@ impl Profiler {
                 }
                 ("<truncated>", "<truncated>")
             }
-            Err(Error::NoThreadState) => ("<no thread state>", UNKNOWN),
             Err(Error::EmptyStack) => ("<no Python frames>", UNKNOWN),
             Err(_) => (UNKNOWN, UNKNOWN),
         };
@@ -146,34 +144,26 @@ impl Profiler {
 
     /// Accounts for a sample whose stack is in `self.stack`.
     fn record(&mut self, address: usize, size: usize, weight: i64) {
-        // An empty allocation takes memory too.
-        let size = size.max(1) as f64;
+        // The chance that an allocation of this size is sampled. An empty one takes memory too. A
+        // division by 0 would give 1 too, but set the thread's floating-point error flag, which
+        // numpy reports as an error of its caller.
+        let chance = match self.config.interval {
+            0 => 1.0,
+            interval => -(-(size.max(1) as f64) / interval as f64).exp_m1(),
+        };
+        // A sampled allocation stands for one over that many of its size.
+        let usage = Usage {
+            objects: 1.0 / chance,
+            bytes: weight,
+        };
         let mut stack = match self.stacks.entry_ref(self.stack.as_slice()) {
             EntryRef::Occupied(entry) => entry,
             EntryRef::Vacant(entry) => entry
                 .insert_entry_with_key(Stack::from(self.stack.as_slice()), StackUsage::default()),
         };
-        stack.get_mut().allocated.add(Usage {
-            objects: weight as f64 / size,
-            bytes: weight,
-        });
-        // The chance that an allocation of this size is sampled. A sampled one stands for one over
-        // that many live allocations. A division by 0 would give 1 too, but set the thread's
-        // floating-point error flag, which numpy reports as an error of its caller.
-        let chance = match self.config.interval {
-            0 => 1.0,
-            interval => -(-size / interval as f64).exp_m1(),
-        };
-        self.live.insert(
-            address,
-            LiveAllocation {
-                stack: Arc::clone(stack.key()),
-                usage: Usage {
-                    objects: 1.0 / chance,
-                    bytes: weight,
-                },
-            },
-        );
+        stack.get_mut().allocated.add(usage);
+        let stack = Arc::clone(stack.key());
+        self.live.insert(address, LiveAllocation { stack, usage });
     }
 
     /// Takes what was allocated since the last snapshot and copies what is in use now.
