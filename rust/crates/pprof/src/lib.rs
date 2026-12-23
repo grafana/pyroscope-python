@@ -63,24 +63,6 @@ pub struct FunctionMirror {
     pub filename: StringID,
 }
 
-/// One frame of a stack whose names are in a [`StringTable`].
-#[derive(Hash, PartialEq, Eq, Clone)]
-pub struct ResolvedFrame {
-    pub function: FunctionMirror,
-    /// Not positive if the line is unknown.
-    pub line: i32,
-}
-
-impl ResolvedFrame {
-    pub fn new(strings: &mut StringTable, name: &str, filename: &str, line: i32) -> Self {
-        let function = FunctionMirror {
-            name: strings.add(name),
-            filename: strings.add(filename),
-        };
-        Self { function, line }
-    }
-}
-
 impl ProfileKind for MemoryProfile {
     type Values = [i64; 4];
     type PeriodConfig = u64;
@@ -276,16 +258,15 @@ impl<K: ProfileKind> PProfBuilder<K> {
     /// for a previously unseen stack. Callers may reuse their frame storage immediately.
     pub fn add_sample(
         &mut self,
-        frames: impl IntoIterator<Item = ResolvedFrame>,
+        frames: impl IntoIterator<Item = (FunctionMirror, i64)>,
         sample_values: K::Values,
     ) {
         let mut location_ids = std::mem::take(&mut self.ffi_locations_scratch);
         location_ids.clear();
         let frames = frames.into_iter();
         location_ids.reserve(frames.size_hint().0);
-        for frame in frames {
-            let function_id = self.add_function_mirror(frame.function);
-            let line = frame.line.max(0).into();
+        for (function, line) in frames {
+            let function_id = self.add_function_mirror(function);
             location_ids.push(self.add_location_mirror(LocationMirror { function_id, line }));
         }
 
@@ -307,12 +288,14 @@ impl<K: ProfileKind> PProfBuilder<K> {
 impl<K: FfiProfileKind> PProfBuilder<K> {
     pub fn add_ffi_sample(&mut self, frames: &[FFIFrame], values: &FFISampleValues) {
         self.add_sample(
-            frames.iter().map(|f| ResolvedFrame {
-                function: FunctionMirror {
-                    name: (&f.function_name).into(),
-                    filename: (&f.file_name).into(),
-                },
-                line: f.line,
+            frames.iter().map(|f| {
+                (
+                    FunctionMirror {
+                        name: (&f.function_name).into(),
+                        filename: (&f.file_name).into(),
+                    },
+                    f.line as i64,
+                )
             }),
             K::value_slots(values),
         );
