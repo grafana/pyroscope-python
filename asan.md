@@ -1,9 +1,9 @@
 # ASAN builds
 
-`docker/asan.Dockerfile` builds CPython, the C++ memory profiler, and the Rust extension (including std) with AddressSanitizer. Test-only: fresh toolchains, no glibc or manylinux constraints.
+`docker/asan.Dockerfile` builds CPython and the Rust extension (including std) with AddressSanitizer. Test-only: fresh toolchains, no glibc or manylinux constraints.
 
 - `runtime` target: CPython from the `PYTHON_REF` branch (default `3.14`), `--enable-shared --with-address-sanitizer --without-pymalloc`, clang 22 on Ubuntu 26.04.
-- `wheel` target: a `linux_*` wheel built with that interpreter, Rust nightly `-Zsanitizer=address` with `build-std`, C/C++ with `-fsanitize=address`. All of it uses recoverable checks.
+- `wheel` target: a `linux_*` wheel built with that interpreter, Rust nightly `-Zsanitizer=address` with `build-std`, C with `-fsanitize=address`. All of it uses recoverable checks.
 
 ## Running
 

@@ -32,6 +32,7 @@ use pyo3::exceptions::{PyDeprecationWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::wrap_pyfunction;
+use pyroscope_python_memalloc as memalloc;
 
 const PYSPY_NAME: &str = "pyspy";
 const PYSPY_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,7 +49,7 @@ fn at_fork_after_in_child(py: Python<'_>) -> PyResult<()> {
     // TODO: Make the signal profiler fork-safe: disarm ITIMER_PROF and SIGPROF
     // handling in the child and reset ACTIVE/HANDLED_SIGNALS without acquiring
     // mutexes that may have been held by threads that did not survive the fork.
-    memory::stop(py);
+    memalloc::stop(py);
     ffikit::at_fork_after_in_child(py);
     AGENT_RUNNING.store(false, Ordering::Release);
     Ok(())
@@ -229,12 +230,11 @@ fn initialize_agent(
         sample_rate,
         PYSPY_NAME,
         PYSPY_VERSION,
-        memory::Config {
-            enabled: mem_enabled,
-            enable_mem_domain: mem_enable_mem_domain,
-            max_nframe: mem_max_nframe,
-            heap_sample_size: mem_heap_sample_size,
-        },
+        mem_enabled.then_some(memalloc::Config {
+            interval: mem_heap_sample_size,
+            max_frames: mem_max_nframe,
+            mem_domain: mem_enable_mem_domain,
+        }),
     )
     .tags(tags)
     .runtime(runtime_name, runtime_version)
