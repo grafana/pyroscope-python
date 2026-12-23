@@ -7,7 +7,6 @@ use std::{
 use crate::{
     backend::{BackendConfig, ReportBatch, ReportData, Tag, ThreadTag, ThreadTagsSet},
     error::Result,
-    memory,
     session::{Session, SessionManager, SessionSignal},
 };
 use std::sync::mpsc::SyncSender;
@@ -16,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use crate::pyspy_backend::{Pyspy, Reporter};
 use crate::signal_backend::Signal;
 use crate::utils::TimeRange;
+use prost::Message;
 use pyo3::Python;
 use pyroscope_python_memalloc as memalloc;
 const LOG_TAG: &str = "Pyroscope::Agent";
@@ -310,11 +310,14 @@ impl PyroscopeAgent {
         let mut batch = Vec::with_capacity(2);
 
         if config.mem_config.is_some() {
-            let pprof = memory::dump_pprof(&time_range);
-            if let Some(pprof) = pprof {
+            // try_attach skips the snapshot while finalizing on 3.13+ only; on
+            // older Pythons the atexit hook is the actual protection.
+            let snapshot = Python::try_attach(memalloc::snapshot).flatten();
+            let profile = snapshot.and_then(|snapshot| snapshot.into_profile(&time_range));
+            if let Some(profile) = profile {
                 batch.push(ReportBatch {
                     profile_type: "memory".to_string(),
-                    data: ReportData::RawPprof(pprof),
+                    data: ReportData::RawPprof(profile.encode_to_vec()),
                 })
             }
         }
