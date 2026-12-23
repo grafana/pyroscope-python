@@ -75,17 +75,17 @@ impl Types for PYO3Types {
     }
 }
 
-pub struct Resolver<T: Types, M: Memory = Recovering> {
+pub struct Resolver<T: Types> {
     lines: Lines,
     frames: Vec<ResolvedFrame>,
     // Allocate bounded decoding storage once, before sampling. Re-reading Python memory
     // on every resolution avoids caching identities of freed or reused objects.
     string_bytes: Vec<u8>,
     text: String,
-    _types: PhantomData<(T, M)>,
+    _types: PhantomData<T>,
 }
 
-impl<T: Types, M: Memory> Resolver<T, M> {
+impl<T: Types> Resolver<T> {
     pub fn new(lines: Lines) -> Self {
         Self {
             lines,
@@ -97,28 +97,28 @@ impl<T: Types, M: Memory> Resolver<T, M> {
         }
     }
 
-    /// Fails if a name cannot be read. The line is -1 if it is unknown.
-    ///
-    /// # Safety
-    /// Reading the code object of `frame`, its names and its line table must meet the
-    /// requirements of `M`.
-    pub unsafe fn resolve_frame(
+    /// Reads the code object of `frame`, its names and its line table. Fails if a name cannot be
+    /// read. The line is -1 if it is unknown.
+    pub fn resolve_frame(
         &mut self,
+        memory: impl Memory,
         frame: &Frame,
         strings: &mut StringTable,
     ) -> Result<ResolvedFrame, Error> {
-        check_type::<M>(frame.code, T::code())?;
-        let name = strings.add(strings::read::<T, M>(
-            word::<M>(frame.code, layout::CO_QUALNAME)?,
+        check_type(memory, frame.code, T::code())?;
+        let name = strings.add(strings::read::<T>(
+            memory,
+            word(memory, frame.code, layout::CO_QUALNAME)?,
             &mut self.string_bytes,
             &mut self.text,
         )?);
-        let filename = strings.add(strings::read::<T, M>(
-            word::<M>(frame.code, layout::CO_FILENAME)?,
+        let filename = strings.add(strings::read::<T>(
+            memory,
+            word(memory, frame.code, layout::CO_FILENAME)?,
             &mut self.string_bytes,
             &mut self.text,
         )?);
-        let line = lines::resolve::<T, M>(frame, self.lines).unwrap_or_else(|_| {
+        let line = lines::resolve::<T>(memory, frame, self.lines).unwrap_or_else(|_| {
             LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
             -1
         });
@@ -127,9 +127,7 @@ impl<T: Types, M: Memory> Resolver<T, M> {
             line,
         })
     }
-}
 
-impl<T: Types> Resolver<T> {
     /// Resolves a stack of the Signal profiler. A name that cannot be read can mean that the
     /// code object is gone, so it fails the whole stack.
     pub fn resolve_stack(
@@ -144,8 +142,7 @@ impl<T: Types> Resolver<T> {
                 return Err(Error::Length);
             }
             for frame in frames {
-                // SAFETY: recovery and source-borrow assumptions are documented at module level.
-                let resolved = unsafe { self.resolve_frame(frame, strings) }?;
+                let resolved = self.resolve_frame(Recovering, frame, strings)?;
                 self.frames.push(resolved);
             }
             Ok(())
@@ -161,55 +158,52 @@ impl<T: Types> Resolver<T> {
 }
 
 #[inline(always)]
-fn check_type<M: Memory>(address: usize, expected: usize) -> Result<(), Error> {
-    if address == 0 || word::<M>(address, layout::OB_TYPE)? != expected {
+fn check_type(memory: impl Memory, address: usize, expected: usize) -> Result<(), Error> {
+    if address == 0 || word(memory, address, layout::OB_TYPE)? != expected {
         return Err(Error::ObjectType(address));
     }
     Ok(())
 }
 
 #[inline(always)]
-fn word<M: Memory>(address: usize, offset: usize) -> Result<usize, Error> {
-    read_u64::<M>(address.wrapping_add(offset)).map(|value| value as usize)
+fn word(memory: impl Memory, address: usize, offset: usize) -> Result<usize, Error> {
+    read_u64(memory, address.wrapping_add(offset)).map(|value| value as usize)
 }
 
 #[inline(always)]
-fn integer<M: Memory>(address: usize, offset: usize) -> Result<i32, Error> {
-    // SAFETY: the callers of `resolve_frame` meet the requirements of `M`.
-    // Read exactly the field width without forming a source reference.
-    unsafe { M::u32(address.wrapping_add(offset)) }
+fn integer(memory: impl Memory, address: usize, offset: usize) -> Result<i32, Error> {
+    // Read exactly the field width.
+    memory
+        .u32(address.wrapping_add(offset))
         .map(|value| value as i32)
         .map_err(|_| Error::ReadMemory)
 }
 
 #[inline(always)]
-fn read_u8<M: Memory>(addr: usize) -> Result<u8, Error> {
-    // SAFETY: the callers of `resolve_frame` meet the requirements of `M`.
-    // No Rust reference to the source is created.
-    unsafe { M::u8(addr) }.map_err(|_| Error::ReadMemory)
+fn read_u8(memory: impl Memory, addr: usize) -> Result<u8, Error> {
+    memory.u8(addr).map_err(|_| Error::ReadMemory)
 }
 
 #[inline(always)]
-fn read_u64<M: Memory>(addr: usize) -> Result<u64, Error> {
-    // SAFETY: the callers of `resolve_frame` meet the requirements of `M`.
-    // No Rust reference to the source is created.
-    unsafe { M::u64(addr) }.map_err(|_| Error::ReadMemory)
+fn read_u64(memory: impl Memory, addr: usize) -> Result<u64, Error> {
+    memory.u64(addr).map_err(|_| Error::ReadMemory)
 }
 
 #[inline(always)]
-fn copy_bytes<M: Memory>(address: usize, len: usize, buffer: &mut [u8]) -> Result<&[u8], Error> {
+fn copy_bytes(
+    memory: impl Memory,
+    address: usize,
+    len: usize,
+    buffer: &mut [u8],
+) -> Result<&[u8], Error> {
     let bytes = buffer.get_mut(..len).ok_or(Error::Length)?;
-    read_into::<M>(address, bytes)?;
+    read_into(memory, address, bytes)?;
     Ok(bytes)
 }
 
 #[inline(always)]
-fn read_into<M: Memory>(addr: usize, out: &mut [u8]) -> Result<(), Error> {
-    // SAFETY: the callers of `resolve_frame` meet the requirements of `M`.
-    // The destination is initialized, exclusively borrowed storage, separate from the source.
-    // Address calculations wrap; `Recovering` recovers faults from unreadable source addresses.
-    // The copy does not form a source reference.
-    unsafe { M::slice(out, addr) }.map_err(|_| Error::ReadMemory)
+fn read_into(memory: impl Memory, addr: usize, out: &mut [u8]) -> Result<(), Error> {
+    memory.slice(out, addr).map_err(|_| Error::ReadMemory)
 }
 
 #[cfg(test)]

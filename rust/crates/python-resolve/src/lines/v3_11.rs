@@ -91,7 +91,7 @@ mod tests {
     fn decode(table: &[u8], first: i32, offset: i32) -> Result<i32, Error> {
         super::super::super::tests::recovery();
         line_number(
-            Table::<Recovering>::new(table.as_ptr() as usize, table.len())?,
+            Table::new(Recovering, table.as_ptr() as usize, table.len())?,
             first,
             offset,
         )
