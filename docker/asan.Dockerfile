@@ -7,15 +7,14 @@ ARG LLVM_VERSION=22
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-rt-${LLVM_VERSION}-dev g++ \
-        make cmake git curl ca-certificates pkg-config \
+        clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-rt-${LLVM_VERSION}-dev gcc \
+        make git curl ca-certificates pkg-config \
         libssl-dev libffi-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
         libsqlite3-dev libreadline-dev libncurses-dev libgdbm-dev uuid-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PATH=/usr/lib/llvm-${LLVM_VERSION}/bin:$PATH
 ENV CC=clang
-ENV CXX=clang++
 ENV ASAN_SYMBOLIZER_PATH=/usr/lib/llvm-${LLVM_VERSION}/bin/llvm-symbolizer
 ENV ASAN_OPTIONS=detect_leaks=0
 
@@ -43,14 +42,12 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-too
     && printf '[unstable]\nbuild-std = ["std", "panic_abort"]\n' > ${CARGO_HOME}/config.toml
 
 ENV CFLAGS="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer -g"
-ENV CXXFLAGS="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer -g"
 ENV RUSTFLAGS="-Zsanitizer=address -Zsanitizer-recover=address -Cforce-frame-pointers=yes -Cdebuginfo=2"
 
 WORKDIR /pyroscope-python
 COPY pyproject.toml setup.py ./
 COPY rust/ rust/
 COPY python/ python/
-COPY dd-trace-py/ dd-trace-py/
 COPY kindasafe/ kindasafe/
 
 COPY --from=pyspy / py-spy/
