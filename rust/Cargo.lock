@@ -1624,6 +1624,7 @@ name = "pyroscope-python-memalloc"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.1",
+ "kindasafe",
  "pyo3",
  "pyroscope-pprof",
  "pyroscope-python-resolve",
@@ -1644,6 +1645,7 @@ dependencies = [
 name = "pyroscope-python-resolve"
 version = "0.1.0"
 dependencies = [
+ "kindasafe",
  "kindasafe_init",
  "libc",
  "pyo3-build-config",

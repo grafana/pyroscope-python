@@ -51,9 +51,10 @@
 //! at, and glibc 2.35 advances a thread only as far as the module it accesses, so threads that
 //! use nothing newer than libpython would be rejected for good.
 
-use crate::{Error, memory::Recovering, read_usize};
+use crate::{Error, read_usize};
 use core::arch::asm;
 use core::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
+use kindasafe::Recovering;
 
 /// `tcbhead_t::dtv`.
 #[cfg(target_arch = "x86_64")]
