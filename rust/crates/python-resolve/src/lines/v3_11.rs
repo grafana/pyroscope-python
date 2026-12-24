@@ -86,7 +86,7 @@ fn varint<M: Memory>(table: &mut Table<M>) -> Result<u32, Error> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use pyroscope_python_unwind::memory::Recovering;
+    use kindasafe::Recovering;
 
     fn decode(table: &[u8], first: i32, offset: i32) -> Result<i32, Error> {
         super::super::super::tests::recovery();
