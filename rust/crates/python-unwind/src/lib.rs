@@ -3,7 +3,7 @@
 //! Walks the CPython frame chain of a thread into a caller-provided slice.
 //! No allocation, no locks, no recursion.
 //!
-//! [`memory::Memory`] selects how [`walk`] reads: the Signal profiler recovers from faults, a
+//! [`kindasafe::Memory`] selects how [`walk`] reads: the Signal profiler recovers from faults, a
 //! profiler that samples its own attached thread does not need to. Everything below is about the
 //! Signal profiler.
 //!
@@ -44,10 +44,9 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod memory;
 pub mod thread_state;
 
-use memory::{Memory, Recovering};
+use kindasafe::{Memory, Recovering};
 use pyroscope_python_offsets as layout;
 use pyroscope_ringbuffer::{Consumer, RingBuffer};
 
@@ -330,7 +329,7 @@ fn read_usize(memory: impl Memory, base: usize, offset: usize) -> Result<usize, 
 mod tests {
     use super::*;
     #[cfg(Py_3_12)]
-    use memory::Direct;
+    use kindasafe::Direct;
     use std::vec;
     #[cfg(Py_3_12)]
     use std::vec::Vec;

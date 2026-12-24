@@ -4,13 +4,13 @@ use crate::Config;
 use crate::sampler::Sampler;
 use hashbrown::HashMap;
 use hashbrown::hash_map::{Entry, EntryRef};
+use kindasafe::Direct;
 use pyo3::Python;
 use pyo3::ffi::compat::PyThreadState_GetUnchecked;
 use pyroscope_pprof::ffi::{FFIFrame, FFISampleValues};
 use pyroscope_pprof::proto::Profile;
 use pyroscope_pprof::{MemoryProfile, PProfBuilder, StringTable, TimeRange};
 use pyroscope_python_resolve::{Lines, PYO3Types, Resolver};
-use pyroscope_python_unwind::memory::Direct;
 use pyroscope_python_unwind::{Error, Frame, walk};
 use std::sync::Arc;
 
