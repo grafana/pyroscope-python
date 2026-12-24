@@ -48,7 +48,9 @@ ENV PATH=/home/builder/.cargo/bin:$PATH
 
 WORKDIR /pyroscope-python
 
-ADD --chown=builder:builder pyproject.toml \
+ADD --chown=builder:builder LICENSE \
+    NOTICE \
+    pyproject.toml \
     setup.py \
     ./
 

@@ -369,10 +369,12 @@ impl From<&StringID> for FFIInternedString {
     }
 }
 
+#[derive(Clone)]
 pub struct StringTable {
     pub set: hashbrown::HashMap<StringSetKey, ()>,
 }
 
+#[derive(Clone)]
 pub struct StringSetKey {
     pub str: String,
     pub index: StringID,
@@ -481,6 +483,7 @@ impl StringTable {
 pub mod ffi {
     use std::ffi::{c_char, c_int};
 
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     #[repr(C)]
     pub struct FFIFrame {
         pub function_name: FFIInternedString,
@@ -502,6 +505,7 @@ pub mod ffi {
         pub heap_count: usize,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     #[repr(C)]
     pub struct FFIInternedString {
         pub index: u32,

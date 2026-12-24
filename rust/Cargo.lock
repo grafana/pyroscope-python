@@ -1620,6 +1620,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyroscope-python-memalloc"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.1",
+ "kindasafe",
+ "pyo3",
+ "pyroscope-pprof",
+ "pyroscope-python-resolve",
+ "pyroscope-python-unwind",
+ "thiserror",
+]
+
+[[package]]
 name = "pyroscope-python-offsets"
 version = "0.1.0"
 dependencies = [
