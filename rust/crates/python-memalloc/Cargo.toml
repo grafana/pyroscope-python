@@ -10,6 +10,7 @@ hashbrown = "0.17.1"
 kindasafe.workspace = true
 pyo3.workspace = true
 pyroscope-pprof = { path = "../pprof" }
+pyroscope-python-offsets = { path = "../python-offsets" }
 pyroscope-python-resolve = { path = "../python-resolve" }
 pyroscope-python-unwind = { path = "../python-unwind" }
 thiserror = "2.0"

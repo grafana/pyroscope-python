@@ -1618,6 +1618,7 @@ dependencies = [
  "kindasafe",
  "pyo3",
  "pyroscope-pprof",
+ "pyroscope-python-offsets",
  "pyroscope-python-resolve",
  "pyroscope-python-unwind",
  "thiserror",

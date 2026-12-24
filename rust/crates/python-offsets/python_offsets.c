@@ -60,6 +60,7 @@ static void write_layouts(void) {
     print_usize("THREAD_FRAME", offsetof(PyThreadState, current_frame));
 #endif
     print_usize("THREAD_ID", offsetof(PyThreadState, thread_id));
+    print_usize("THREAD_INTERPRETER", offsetof(PyThreadState, interp));
 #if PY_VERSION_HEX < 0x030d0000
     print_usize("EXECUTABLE", offsetof(_PyInterpreterFrame, f_code));
 #else
