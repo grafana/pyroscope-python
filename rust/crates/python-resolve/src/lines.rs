@@ -3,7 +3,7 @@
 //! Offsets are bytes, ranges are half-open, and -1 means no source line. The decoder
 //! consumes untrusted bytes, checking truncation and arithmetic.
 
-use super::{Error, Frame, Lines, Types, check_type, integer, layout, word};
+use super::{Error, Frame, Lines, Memory, Types, check_type, integer, layout, word};
 
 // Bound decoder work for reused addresses or torn reads.
 const MAX_LINE_TABLE_BYTES: usize = 1 << 20;
@@ -12,17 +12,19 @@ mod v3_11;
 
 use v3_11::line_number as decode;
 
-struct Table {
+struct Table<M> {
+    memory: M,
     address: usize,
     remaining: usize,
 }
 
-impl Table {
-    fn new(address: usize, len: usize) -> Result<Self, Error> {
+impl<M: Memory> Table<M> {
+    fn new(memory: M, address: usize, len: usize) -> Result<Self, Error> {
         if len > MAX_LINE_TABLE_BYTES {
             return Err(Error::Length);
         }
         Ok(Self {
+            memory,
             address,
             remaining: len,
         })
@@ -33,29 +35,32 @@ impl Table {
         if self.remaining == 0 {
             return Err(Error::LineTable);
         }
-        // SAFETY: the resolver's recovery and source-borrow preconditions apply.
-        // Read only a byte within the declared table, without forming a source reference.
-        let byte = unsafe { kindasafe::u8(self.address as u64) }.map_err(|_| Error::ReadMemory)?;
+        // Read only a byte within the declared table.
+        let byte = self.memory.u8(self.address)?;
         self.address = self.address.wrapping_add(1);
         self.remaining -= 1;
         Ok(byte)
     }
 }
 
-pub(super) fn resolve<T: Types>(frame: &Frame, mode: Lines) -> Result<i32, Error> {
+pub(super) fn resolve<T: Types>(
+    memory: impl Memory,
+    frame: &Frame,
+    mode: Lines,
+) -> Result<i32, Error> {
     Ok(match mode {
         Lines::NoLine => 0,
-        Lines::First => integer(frame.code, layout::CO_FIRSTLINENO)?,
+        Lines::First => integer(memory, frame.code, layout::CO_FIRSTLINENO)?,
         Lines::LastInstruction => {
             let offset = instruction_offset(frame)?;
-            let first = integer(frame.code, layout::CO_FIRSTLINENO)?;
+            let first = integer(memory, frame.code, layout::CO_FIRSTLINENO)?;
             if offset < 0 {
                 first
             } else {
-                let address = word(frame.code, layout::CO_LINETABLE)?;
-                check_type(address, T::bytes())?;
-                let len = word(address, layout::BYTES_SIZE)?;
-                let table = Table::new(address.wrapping_add(layout::BYTES_DATA), len)?;
+                let address = word(memory, frame.code, layout::CO_LINETABLE)?;
+                check_type(memory, address, T::bytes())?;
+                let len = word(memory, address, layout::BYTES_SIZE)?;
+                let table = Table::new(memory, address.wrapping_add(layout::BYTES_DATA), len)?;
                 line_number(table, first, offset)?
             }
         }
@@ -86,7 +91,7 @@ fn instruction_offset(frame: &Frame) -> Result<i32, Error> {
 }
 
 #[inline(always)]
-fn line_number(table: Table, first: i32, offset: i32) -> Result<i32, Error> {
+fn line_number<M: Memory>(table: Table<M>, first: i32, offset: i32) -> Result<i32, Error> {
     if offset < 0 {
         return Ok(first);
     }
@@ -97,6 +102,8 @@ fn line_number(table: Table, first: i32, offset: i32) -> Result<i32, Error> {
 mod tests {
     use super::super::tests::recorded_frame;
     use super::*;
+    #[cfg(not(miri))]
+    use kindasafe::Recovering;
 
     #[test]
     fn converts_instructions_to_byte_offsets() {
@@ -138,15 +145,15 @@ mod tests {
     fn table_reads_live_bytes_with_length_bounds() {
         super::super::tests::recovery();
         let mut bytes = [11u8, 22];
-        let mut table = Table::new(bytes.as_ptr() as usize, bytes.len()).unwrap();
+        let mut table = Table::new(Recovering, bytes.as_ptr() as usize, bytes.len()).unwrap();
         assert_eq!(table.next().unwrap(), 11);
         bytes[1] = 33;
         assert_eq!(table.next().unwrap(), bytes[1]);
         assert!(matches!(table.next(), Err(Error::LineTable)));
-        let mut empty = Table::new(0, 0).unwrap();
+        let mut empty = Table::new(Recovering, 0, 0).unwrap();
         assert!(matches!(empty.next(), Err(Error::LineTable)));
         assert!(matches!(
-            Table::new(0, MAX_LINE_TABLE_BYTES + 1),
+            Table::new(Recovering, 0, MAX_LINE_TABLE_BYTES + 1),
             Err(Error::Length)
         ));
     }
@@ -159,18 +166,18 @@ mod tests {
 
         let address = memory.write_prefix(&[0x80, 0x01, 0x80]);
         assert_eq!(
-            v3_11::line_number(Table::new(address, 4).unwrap(), 10, 0).unwrap(),
+            v3_11::line_number(Table::new(Recovering, address, 4).unwrap(), 10, 0).unwrap(),
             10
         );
         assert!(matches!(
-            v3_11::line_number(Table::new(address, 4).unwrap(), 10, 2),
+            v3_11::line_number(Table::new(Recovering, address, 4).unwrap(), 10, 2),
             Err(Error::ReadMemory)
         ));
 
         // A complete entry ending at the last readable byte must not overread.
         let address = memory.write_prefix(&[0x80, 0x01]);
         assert_eq!(
-            v3_11::line_number(Table::new(address, 2).unwrap(), 10, 0).unwrap(),
+            v3_11::line_number(Table::new(Recovering, address, 2).unwrap(), 10, 0).unwrap(),
             10
         );
     }
@@ -264,7 +271,7 @@ mod tests {
                 for (offset, expected) in fields[2].split(',').enumerate() {
                     assert_eq!(
                         line_number(
-                            Table::new(table.as_ptr() as usize, table.len()).unwrap(),
+                            Table::new(Recovering, table.as_ptr() as usize, table.len()).unwrap(),
                             first,
                             offset as i32
                         )

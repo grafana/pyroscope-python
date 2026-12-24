@@ -119,9 +119,9 @@ pub fn module_of(address: usize) -> Option<Module> {
 
 #[inline(always)]
 fn read(address: usize) -> Result<usize, Error> {
-    // SAFETY: a pointer-sized load under kindasafe's recovery preconditions, documented at
-    // crate level. No Rust reference to the source memory is created.
-    unsafe { kindasafe::u64(address as u64) }
+    // A pointer-sized load under kindasafe's recovery preconditions, documented at crate level.
+    // No Rust reference to the source memory is created.
+    kindasafe::u64(address as u64)
         .map(|word| word as usize)
         .map_err(|_| Error::Read)
 }

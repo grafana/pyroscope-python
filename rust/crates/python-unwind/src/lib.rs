@@ -1,7 +1,11 @@
 #![no_std]
 
-//! Walks the CPython frame chain of a thread from a signal handler into a caller-provided slice.
+//! Walks the CPython frame chain of a thread into a caller-provided slice.
 //! No allocation, no locks, no recursion.
+//!
+//! [`kindasafe::Memory`] selects how [`walk`] reads: the Signal profiler recovers from faults, a
+//! profiler that samples its own attached thread does not need to. Everything below is about the
+//! Signal profiler.
 //!
 //! The handler records only code object addresses. Names are resolved later on a normal thread
 //! using kindasafe under its recovery and source-borrow preconditions. An address alone does
@@ -42,6 +46,7 @@ extern crate std;
 
 pub mod thread_state;
 
+use kindasafe::{Memory, Recovering};
 use pyroscope_python_offsets as layout;
 use pyroscope_ringbuffer::{Consumer, RingBuffer};
 
@@ -49,8 +54,12 @@ pub use layout::{OB_TYPE, PY_VERSION};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Maximum number of frames visited in one stack, including skipped frames.
+/// Maximum number of frames in one recorded stack.
 pub const MAX_FRAMES: usize = 256;
+
+/// Maximum number of frames visited in one walk, including skipped frames. Ends the walk of a
+/// chain with a loop.
+pub const MAX_VISITED: usize = 1024;
 
 const EXECUTABLE_MASK: usize = {
     #[cfg(Py_3_14)]
@@ -89,7 +98,7 @@ pub enum Error {
     InvalidCodeType,
     /// A Python frame's owner was not defined by the target CPython version.
     InvalidFrameOwner,
-    /// The output slice has no room, or the chain exceeds [`MAX_FRAMES`] (including loops).
+    /// The output slice has no room, or the chain exceeds [`MAX_VISITED`] (including loops).
     Truncated,
 }
 
@@ -99,6 +108,16 @@ pub struct Frame {
     pub code: usize,
     /// `prev_instr` on 3.11 and 3.12, `instr_ptr` from 3.13.
     pub instr: usize,
+}
+
+/// The frames that a [`walk`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stack<'a> {
+    /// Innermost first.
+    pub frames: &'a [Frame],
+    /// Whether outer frames are missing: the output slice has no room for them, or the chain
+    /// exceeds [`MAX_VISITED`].
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +215,7 @@ impl Metrics {
 ///
 /// An invalid frame owner or an executable whose type is not `PyCode_Type` fails the entire stack.
 /// A chain without a Python frame fails with [`Error::EmptyStack`].
-/// [`MAX_FRAMES`] bounds the walk, skipped frames included.
+/// [`MAX_VISITED`] bounds the walk, skipped frames included.
 /// Writes the calling thread's frames into `frames`, innermost first, and returns that subslice.
 /// On error, the caller must discard the partial stack.
 /// Unwind errors are counted here; publishing the stack is the caller's responsibility.
@@ -205,11 +224,10 @@ pub fn unwind(frames: &mut [Frame]) -> Result<&[Frame], Error> {
 }
 
 fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[Frame], Error> {
-    let result = if tstate == 0 {
-        Err(Error::NoThreadState)
-    } else {
-        walk(tstate, frames)
-    };
+    let result = walk(Recovering, tstate, frames).and_then(|stack| match stack.truncated {
+        true => Err(Error::Truncated),
+        false => Ok(stack.frames),
+    });
     result.inspect_err(|error| {
         let counter = match error {
             Error::NoThreadState => &METRICS.no_thread_state,
@@ -224,27 +242,37 @@ fn unwind_thread(tstate: usize, frames: &mut [Frame], count: usize) -> Result<&[
 }
 
 #[inline(always)]
-fn current_frame(tstate: usize) -> Result<usize, Error> {
-    let frame = read_usize(tstate, layout::THREAD_FRAME)?;
+fn current_frame(memory: impl Memory, tstate: usize) -> Result<usize, Error> {
+    let frame = read_usize(memory, tstate, layout::THREAD_FRAME)?;
     #[cfg(not(Py_3_13))]
-    let frame = read_usize(frame, layout::CFRAME_FRAME)?;
+    let frame = read_usize(memory, frame, layout::CFRAME_FRAME)?;
     Ok(frame)
 }
 
-fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
+/// Writes the frames of a thread into `frames`. `tstate` is the address of its `PyThreadState`,
+/// or 0 if it has none, which fails with [`Error::NoThreadState`]. Fails for the whole stack
+/// like [`unwind`], except that it returns the innermost frames of a truncated one.
+///
+/// Reads the thread state, its frame chain and the code objects on the chain.
+pub fn walk(memory: impl Memory, tstate: usize, frames: &mut [Frame]) -> Result<Stack<'_>, Error> {
+    if tstate == 0 {
+        return Err(Error::NoThreadState);
+    }
     let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
-    let mut frame = current_frame(tstate)?;
+    let mut frame = current_frame(memory, tstate)?;
     let mut visited = 0;
     let mut pushed = 0;
+    let mut truncated = false;
     while frame != 0 {
-        if visited == MAX_FRAMES {
-            return Err(Error::Truncated);
+        if visited == MAX_VISITED {
+            truncated = true;
+            break;
         }
         visited += 1;
-        let previous = read_usize(frame, layout::PREVIOUS)?;
+        let previous = read_usize(memory, frame, layout::PREVIOUS)?;
         #[cfg(Py_3_12)]
         {
-            let owner = read_u8(frame, layout::OWNER)?;
+            let owner = read_u8(memory, frame, layout::OWNER)?;
             if owner > MAX_OWNER {
                 return Err(Error::InvalidFrameOwner);
             }
@@ -253,46 +281,46 @@ fn walk(tstate: usize, frames: &mut [Frame]) -> Result<&[Frame], Error> {
                 continue;
             }
         }
-        let executable = read_usize(frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
-        let instr = read_usize(frame, layout::INSTR)?;
+        let executable = read_usize(memory, frame, layout::EXECUTABLE)? & EXECUTABLE_MASK;
+        let instr = read_usize(memory, frame, layout::INSTR)?;
 
-        if executable == 0 || read_usize(executable, OB_TYPE)? != code_type {
+        if executable == 0 || read_usize(memory, executable, OB_TYPE)? != code_type {
             return Err(Error::InvalidCodeType);
         }
-        *frames.get_mut(pushed).ok_or(Error::Truncated)? = Frame {
+        let Some(slot) = frames.get_mut(pushed) else {
+            truncated = true;
+            break;
+        };
+        *slot = Frame {
             code: executable,
             instr,
         };
         pushed += 1;
         frame = previous;
     }
-    if pushed == 0 {
+    if pushed == 0 && !truncated {
         // pre 3.15 - current frame null (no python code)
         // 3.15 only the skipped base frame (no python code), or a null frame from a stale tstate
         return Err(Error::EmptyStack); // render as dropped in pprof instead of emtpy stack
     }
-    Ok(&frames[..pushed])
+    Ok(Stack {
+        frames: &frames[..pushed],
+        truncated,
+    })
 }
 
 #[cfg(Py_3_12)]
 #[inline(always)]
-fn read_u8(base: usize, offset: usize) -> Result<u8, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: current-thread frame fields are read under the ownership and recovery
-    // preconditions documented at crate level, without forming a source reference.
-    unsafe { kindasafe::u8(addr as u64) }.map_err(|_| Error::Read)
+fn read_u8(memory: impl Memory, base: usize, offset: usize) -> Result<u8, Error> {
+    memory
+        .u8(base.wrapping_add(offset))
+        .map_err(|_| Error::Read)
 }
 
 #[inline(always)]
-fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
-    let addr = base.wrapping_add(offset);
-    // SAFETY: these are pointer-sized fields of the interrupted thread's retained frame
-    // chain/code objects, under the runtime ownership assumptions documented at crate level,
-    // or words of its TCB, DTV and TLS blocks, which belong to the interrupted thread.
-    // No Rust reference to source memory is created. Recovery initialization, preserved
-    // handlers, and unblocked recovery signals are caller preconditions documented at
-    // crate level.
-    unsafe { kindasafe::u64(addr as u64) }
+fn read_usize(memory: impl Memory, base: usize, offset: usize) -> Result<usize, Error> {
+    memory
+        .u64(base.wrapping_add(offset))
         .map(|word| word as usize)
         .map_err(|_| Error::Read)
 }
@@ -300,7 +328,11 @@ fn read_usize(base: usize, offset: usize) -> Result<usize, Error> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    #[cfg(Py_3_12)]
+    use kindasafe::Direct;
     use std::vec;
+    #[cfg(Py_3_12)]
+    use std::vec::Vec;
 
     // Serialize tests that inspect the process-wide counters.
     static METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -426,20 +458,115 @@ mod tests {
         assert_eq!(METRICS.read_errors.load(Ordering::Relaxed), read_before);
     }
 
+    /// Marks a synthetic frame as one that the walk skips.
+    #[cfg(Py_3_12)]
+    fn skip(frame: &mut [usize; 16]) {
+        let owner = SKIP_OWNERS.trailing_zeros() as u8;
+        // SAFETY: OWNER is a byte offset within the synthetic frame array.
+        unsafe {
+            frame
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(layout::OWNER)
+                .write(owner)
+        };
+    }
+
+    /// Calls `check` with the thread state of a thread whose innermost frame is `frame`.
+    #[cfg(Py_3_12)]
+    fn with_thread_state(frame: usize, check: impl FnOnce(usize)) {
+        #[cfg(not(Py_3_13))]
+        let mut cframe = [0usize; 4];
+        #[cfg(not(Py_3_13))]
+        let frame = {
+            set(&mut cframe, layout::CFRAME_FRAME, frame);
+            cframe.as_ptr() as usize
+        };
+        let mut tstate = [0usize; 32];
+        set(&mut tstate, layout::THREAD_FRAME, frame);
+        check(tstate.as_ptr() as usize);
+    }
+
+    #[cfg(Py_3_12)]
+    #[test]
+    fn skipped_frames_do_not_count_towards_the_frame_limit() {
+        init();
+        let mut code = [0usize; 4];
+        let code_type = (&raw mut pyo3_ffi::PyCode_Type) as usize;
+        set(&mut code, OB_TYPE, code_type);
+        let code = code.as_ptr() as usize;
+        // C code called every Python frame.
+        let mut frames = vec![[0usize; 16]; 2 * MAX_FRAMES];
+        for index in 0..frames.len() {
+            let previous = frames.get(index + 1);
+            let previous = previous.map_or(0, |frame| frame.as_ptr() as usize);
+            let frame = &mut frames[index];
+            set(frame, layout::PREVIOUS, previous);
+            if index % 2 == 0 {
+                set(frame, layout::EXECUTABLE, code);
+                set(frame, layout::INSTR, index);
+            } else {
+                skip(frame);
+            }
+        }
+        let expected: Vec<_> = (0..MAX_FRAMES)
+            .map(|index| Frame {
+                code,
+                instr: 2 * index,
+            })
+            .collect();
+        with_thread_state(frames.as_ptr() as usize, |tstate| {
+            let mut output = [Frame::default(); MAX_FRAMES];
+            assert_eq!(unwind_thread(tstate, &mut output, 1), Ok(&expected[..]));
+
+            // `walk` returns the innermost frames of a truncated stack.
+            // SAFETY: the synthetic state, frames and code object are alive.
+            let memory = unsafe { Direct::new() };
+            let stack = walk(memory, tstate, &mut output[..10]);
+            let expected = Stack {
+                frames: &expected[..10],
+                truncated: true,
+            };
+            assert_eq!(stack, Ok(expected));
+        });
+    }
+
+    #[cfg(Py_3_12)]
+    #[test]
+    fn walk_of_a_loop_of_skipped_frames_ends() {
+        let mut frame = [0usize; 16];
+        skip(&mut frame);
+        let address = frame.as_ptr() as usize;
+        set(&mut frame, layout::PREVIOUS, address);
+        with_thread_state(address, |tstate| {
+            // SAFETY: the synthetic state and frame are alive.
+            let memory = unsafe { Direct::new() };
+            let stack = walk(memory, tstate, &mut []);
+            let expected = Stack {
+                frames: &[],
+                truncated: true,
+            };
+            assert_eq!(stack, Ok(expected));
+        });
+    }
+
     #[test]
     fn address_overflows_are_recovered_as_read_errors() {
         init();
         for offset in [0, 1] {
-            assert_eq!(read_usize(usize::MAX, offset), Err(Error::Read));
+            assert_eq!(read_usize(Recovering, usize::MAX, offset), Err(Error::Read));
             #[cfg(Py_3_12)]
-            assert_eq!(read_u8(usize::MAX, offset), Err(Error::Read));
+            assert_eq!(read_u8(Recovering, usize::MAX, offset), Err(Error::Read));
         }
         let value = 0x8123_4567_89ab_cdefusize;
-        assert_eq!(read_usize(&raw const value as usize, 0), Ok(value));
+        assert_eq!(
+            read_usize(Recovering, &raw const value as usize, 0),
+            Ok(value)
+        );
         #[cfg(Py_3_12)]
         {
             let value = 0xffu8;
-            assert_eq!(read_u8(&raw const value as usize, 0), Ok(value));
+            assert_eq!(read_u8(Recovering, &raw const value as usize, 0), Ok(value));
         }
     }
 

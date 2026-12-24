@@ -2,6 +2,10 @@
 //! checked against CPython headers; names are copied and line tables are read in place.
 //! No Python API is called on a sampled address and no reference to Python memory is formed.
 //!
+//! A profiler that resolves the frames of its own attached thread reads them with
+//! [`Direct`](kindasafe::Direct) loads. The rest is about the Signal
+//! profiler, which resolves the frames of other threads later.
+//!
 //! Session startup initializes recovery. The application must preserve its handlers and keep
 //! SIGSEGV/SIGBUS unblocked on the resolver thread. Source ranges must not overlap unrelated
 //! live Rust exclusive borrows, including after allocation reuse. These are runtime assumptions,
@@ -14,6 +18,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use kindasafe::{Memory, ReadMemError, Recovering};
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
 
@@ -39,6 +44,12 @@ pub enum Error {
     LineTable,
     #[error("failed to read memory")]
     ReadMemory,
+}
+
+impl From<ReadMemError> for Error {
+    fn from(_: ReadMemError) -> Self {
+        Self::ReadMemory
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +103,40 @@ impl<T: Types> Resolver<T> {
         }
     }
 
+    /// Reads the code object of `frame`, its names and its line table. Fails if a name cannot be
+    /// read. The line is -1 if it is unknown.
+    pub fn resolve_frame(
+        &mut self,
+        memory: impl Memory,
+        frame: &Frame,
+        strings: &mut StringTable,
+    ) -> Result<FFIFrame, Error> {
+        check_type(memory, frame.code, T::code())?;
+        let name = strings.add(strings::read::<T>(
+            memory,
+            word(memory, frame.code, layout::CO_QUALNAME)?,
+            &mut self.string_bytes,
+            &mut self.text,
+        )?);
+        let filename = strings.add(strings::read::<T>(
+            memory,
+            word(memory, frame.code, layout::CO_FILENAME)?,
+            &mut self.string_bytes,
+            &mut self.text,
+        )?);
+        let line = lines::resolve::<T>(memory, frame, self.lines).unwrap_or_else(|_| {
+            LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
+            -1
+        });
+        Ok(FFIFrame {
+            function_name: (&name).into(),
+            file_name: (&filename).into(),
+            line,
+        })
+    }
+
+    /// Resolves a stack of the Signal profiler. A name that cannot be read can mean that the
+    /// code object is gone, so it fails the whole stack.
     pub fn resolve_stack(
         &mut self,
         frames: &[Frame],
@@ -104,28 +149,8 @@ impl<T: Types> Resolver<T> {
                 return Err(Error::Length);
             }
             for frame in frames {
-                check_type(frame.code, T::code())?;
-                strings::read::<T>(
-                    word(frame.code, layout::CO_QUALNAME)?,
-                    &mut self.string_bytes,
-                    &mut self.text,
-                )?;
-                let name = strings.add(&self.text);
-                strings::read::<T>(
-                    word(frame.code, layout::CO_FILENAME)?,
-                    &mut self.string_bytes,
-                    &mut self.text,
-                )?;
-                let filename = strings.add(&self.text);
-                let line = lines::resolve::<T>(frame, self.lines).unwrap_or_else(|_| {
-                    LINE_RESOLUTION_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    -1
-                });
-                self.frames.push(FFIFrame {
-                    function_name: (&name).into(),
-                    file_name: (&filename).into(),
-                    line,
-                });
+                let resolved = self.resolve_frame(Recovering, frame, strings)?;
+                self.frames.push(resolved);
             }
             Ok(())
         })();
@@ -140,49 +165,34 @@ impl<T: Types> Resolver<T> {
 }
 
 #[inline(always)]
-fn check_type(address: usize, expected: usize) -> Result<(), Error> {
-    if address == 0 || word(address, layout::OB_TYPE)? != expected {
+fn check_type(memory: impl Memory, address: usize, expected: usize) -> Result<(), Error> {
+    if address == 0 || word(memory, address, layout::OB_TYPE)? != expected {
         return Err(Error::ObjectType(address));
     }
     Ok(())
 }
 
 #[inline(always)]
-fn word(address: usize, offset: usize) -> Result<usize, Error> {
-    read_u64(address.wrapping_add(offset)).map(|value| value as usize)
+fn word(memory: impl Memory, address: usize, offset: usize) -> Result<usize, Error> {
+    Ok(memory.u64(address.wrapping_add(offset))? as usize)
 }
 
 #[inline(always)]
-fn integer(address: usize, offset: usize) -> Result<i32, Error> {
-    let addr = address.wrapping_add(offset);
-    // SAFETY: recovery and source-borrow assumptions are documented at module level.
-    // Read exactly the field width without forming a source reference.
-    unsafe { kindasafe::u32(addr as u64) }
-        .map(|value| value as i32)
-        .map_err(|_| Error::ReadMemory)
+fn integer(memory: impl Memory, address: usize, offset: usize) -> Result<i32, Error> {
+    // Read exactly the field width.
+    Ok(memory.u32(address.wrapping_add(offset))? as i32)
 }
 
 #[inline(always)]
-fn read_u64(addr: usize) -> Result<u64, Error> {
-    // SAFETY: recovery and source-borrow assumptions are documented at module level.
-    // No Rust reference to the source is created.
-    unsafe { kindasafe::u64(addr as u64) }.map_err(|_| Error::ReadMemory)
-}
-
-#[inline(always)]
-fn copy_bytes(address: usize, len: usize, buffer: &mut [u8]) -> Result<&[u8], Error> {
+fn copy_bytes(
+    memory: impl Memory,
+    address: usize,
+    len: usize,
+    buffer: &mut [u8],
+) -> Result<&[u8], Error> {
     let bytes = buffer.get_mut(..len).ok_or(Error::Length)?;
-    read_into(address, bytes)?;
+    memory.slice(bytes, address)?;
     Ok(bytes)
-}
-
-#[inline(always)]
-fn read_into(addr: usize, out: &mut [u8]) -> Result<(), Error> {
-    // SAFETY: recovery and source-borrow assumptions are documented at module level.
-    // The destination is initialized, exclusively borrowed storage, separate from the source.
-    // Address calculations wrap; kindasafe recovers faults from unreadable source addresses.
-    // The copy does not form a source reference.
-    unsafe { kindasafe::slice(out, addr as u64) }.map_err(|_| Error::ReadMemory)
 }
 
 #[cfg(test)]
