@@ -7,7 +7,6 @@ use std::{
 use crate::{
     backend::{BackendConfig, ReportBatch, ReportData, Tag, ThreadTag, ThreadTagsSet},
     error::Result,
-    memory,
     session::{Session, SessionManager, SessionSignal},
 };
 use std::sync::mpsc::SyncSender;
@@ -16,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use crate::pyspy_backend::{Pyspy, Reporter};
 use crate::signal_backend::Signal;
 use crate::utils::TimeRange;
+use prost::Message;
 use pyo3::Python;
+use pyroscope_python_memalloc as memalloc;
 const LOG_TAG: &str = "Pyroscope::Agent";
 const DEFAULT_UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Clone)]
@@ -42,7 +43,8 @@ pub struct PyroscopeConfig {
     pub http_headers: HashMap<String, String>,
     /// How often the agent snapshots and uploads profile data.
     pub upload_interval: Duration,
-    pub mem_config: crate::memory::Config,
+    /// `None` if memory profiling is disabled.
+    pub mem_config: Option<memalloc::Config>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +60,7 @@ impl PyroscopeConfig {
         sample_rate: u32,
         spy_name: impl AsRef<str>,
         spy_version: impl AsRef<str>,
-        mem_config: crate::memory::Config,
+        mem_config: Option<memalloc::Config>,
     ) -> Self {
         Self {
             url: url.as_ref().to_owned(),
@@ -307,12 +309,15 @@ impl PyroscopeAgent {
 
         let mut batch = Vec::with_capacity(2);
 
-        if config.mem_config.enabled {
-            let pprof = memory::dump_pprof(config.mem_config.heap_sample_size, &time_range);
-            if let Some(pprof) = pprof {
+        if config.mem_config.is_some() {
+            // try_attach skips the snapshot while finalizing on 3.13+ only; on
+            // older Pythons the atexit hook is the actual protection.
+            let snapshot = Python::try_attach(memalloc::snapshot).flatten();
+            let profile = snapshot.and_then(|snapshot| snapshot.into_profile(&time_range));
+            if let Some(profile) = profile {
                 batch.push(ReportBatch {
                     profile_type: "memory".to_string(),
-                    data: ReportData::RawPprof(pprof),
+                    data: ReportData::RawPprof(profile.encode_to_vec()),
                 })
             }
         }
@@ -409,12 +414,7 @@ mod tests {
                     100,
                     "pyspy",
                     "1.4.0",
-                    memory::Config {
-                        enabled: false,
-                        enable_mem_domain: false,
-                        max_nframe: 0,
-                        heap_sample_size: 0,
-                    },
+                    None,
                 );
                 config.tags.insert("env".into(), "prod".into());
                 if let Some(value) = user_pid {

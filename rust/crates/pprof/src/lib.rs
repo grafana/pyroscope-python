@@ -13,12 +13,6 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[repr(C)]
-pub enum PprofBuilderType {
-    Memory,
-}
-
 /// What a `PProfBuilder` is building: the sample types it emits, and the value
 /// layout of one accumulated row.
 pub trait ProfileKind {
@@ -36,7 +30,7 @@ pub trait ProfileKind {
     );
 }
 
-/// A kind whose samples cross the FFI boundary as `FFISampleValues`.
+/// A kind whose samples are given as `FFISampleValues`.
 pub trait FfiProfileKind: ProfileKind {
     fn value_slots(values: &FFISampleValues) -> Self::Values;
 }
@@ -352,9 +346,6 @@ impl StringID {
         let id: u32 = id as u32;
         Self { index: id }
     }
-    pub fn empty_ffi_string() -> FFIInternedString {
-        FFIInternedString { index: 0 }
-    }
 }
 
 impl From<&FFIInternedString> for StringID {
@@ -444,15 +435,6 @@ impl StringTable {
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_get_ffi(&self, id: &FFIInternedString) -> &str {
-        self.set
-            .iter()
-            .find(|it| it.0.index.index == id.index)
-            .map(|it| it.0.str.as_str())
-            .unwrap_or("NOT FOUND WTF")
-    }
-
     pub fn memory_size_bytes(&self) -> usize {
         let mut sz: usize = self.set.allocation_size();
         for x in self.set.keys() {
@@ -481,7 +463,7 @@ impl StringTable {
 }
 
 pub mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::c_int;
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     #[repr(C)]
@@ -489,12 +471,6 @@ pub mod ffi {
         pub function_name: FFIInternedString,
         pub file_name: FFIInternedString,
         pub line: c_int,
-    }
-
-    #[repr(C)]
-    pub struct FFIStringView {
-        pub data: *const c_char,
-        pub len: usize,
     }
 
     #[repr(C)]
@@ -637,8 +613,7 @@ mod tests {
 
     #[test]
     fn new_string_table_interns_empty_at_zero() {
-        // Every "interning failed, so index 0" path in encode::interner
-        // depends on index 0 being the empty string.
+        // pprof requires string 0 to be empty.
         let mut strings = StringTable::new();
         assert_eq!(strings.add("").index, 0);
     }
@@ -662,11 +637,6 @@ mod tests {
 
     #[test]
     fn take_profile_and_reset_leaves_the_string_table_intact() {
-        // The master table is shared by every profiler and must survive every
-        // upload window: indices handed out to C++ in one window still have to
-        // resolve in the next, because live tracebacks keep holding them.
-        // dump_pprof is feature-gated and needs Python attached, so the
-        // property is tested directly here.
         let mut builder = PProfBuilder::<MemoryProfile>::new();
         let mut strings = StringTable::new();
         let time_range = TimeRange::new(UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(10)).unwrap();

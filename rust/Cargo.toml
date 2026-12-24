@@ -34,6 +34,7 @@ name = "_native"
 
 [dependencies]
 pyroscope-pprof = { path = "crates/pprof" }
+pyroscope-python-memalloc = { path = "crates/python-memalloc" }
 pyroscope-python-resolve = { path = "crates/python-resolve" }
 anyhow = "1"
 kindasafe_init.workspace = true
@@ -62,5 +63,4 @@ lto = "fat"
 debug = 1
 
 [build-dependencies]
-cmake = "0.1"
 pyo3-build-config.workspace = true
