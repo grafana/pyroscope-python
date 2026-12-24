@@ -103,7 +103,7 @@ mod tests {
     use super::super::tests::recorded_frame;
     use super::*;
     #[cfg(not(miri))]
-    use pyroscope_python_unwind::memory::Recovering;
+    use kindasafe::Recovering;
 
     #[test]
     fn converts_instructions_to_byte_offsets() {
