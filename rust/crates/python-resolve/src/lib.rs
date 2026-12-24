@@ -3,7 +3,7 @@
 //! No Python API is called on a sampled address and no reference to Python memory is formed.
 //!
 //! A profiler that resolves the frames of its own attached thread reads them with
-//! [`Direct`](pyroscope_python_unwind::memory::Direct) loads. The rest is about the Signal
+//! [`Direct`](kindasafe::Direct) loads. The rest is about the Signal
 //! profiler, which resolves the frames of other threads later.
 //!
 //! Session startup initializes recovery. The application must preserve its handlers and keep
@@ -18,8 +18,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use kindasafe::{Memory, ReadMemError, Recovering};
 use pyroscope_pprof::{StringTable, ffi::FFIFrame};
-use pyroscope_python_unwind::memory::{Memory, ReadMemError, Recovering};
 use pyroscope_python_unwind::{Frame, MAX_FRAMES, METRICS};
 
 mod lines;
